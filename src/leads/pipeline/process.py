@@ -491,7 +491,7 @@ def load_country(
     settings: Settings,
 ) -> Counter[str]:
     """Match one country's rows and write the resulting leads."""
-    rows, chunk = data.rows, settings.batch.db_chunk_size
+    rows = data.rows
     matches = [to_match_record(r) for r in rows]
     clusters = cluster_records(
         matches,
@@ -500,6 +500,20 @@ def load_country(
         radius_m=settings.match.geo_radius_m,
         max_shared_key_group=settings.match.max_shared_key_group,
     )
+    return write_matched_clusters(session, data, matches, clusters, run_id, seen_at, settings)
+
+
+def write_matched_clusters(
+    session: Session,
+    data: CountryInput,
+    matches: list[MatchRecord],
+    clusters: list[list[int]],
+    run_id: uuid.UUID,
+    seen_at: datetime,
+    settings: Settings,
+) -> Counter[str]:
+    """Store complete clusters from the same country, keeping existing lead identities."""
+    rows, chunk = data.rows, settings.batch.db_chunk_size
     known_ids = _existing_ids(session, rows, chunk)
     stored = _existing_leads(session, sorted(set(known_ids.values())), chunk)
 

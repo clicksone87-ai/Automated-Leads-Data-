@@ -4,6 +4,8 @@
 secrets/
 data/
 backups/
+leads-move.zip
+Lead system test report.html
 **/__pycache__
 .pytest_cache
 .mypy_cache

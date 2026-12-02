@@ -6,6 +6,8 @@ data/*
 !data/.gitkeep
 backups/*
 !backups/.gitkeep
+/leads-move.zip
+/Lead system test report.html
 
 # Python
 __pycache__/

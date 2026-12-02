@@ -6,14 +6,16 @@ The user reviews and sends from Gmail. This module never calls messages.send.
 from __future__ import annotations
 
 import base64
+import time
 from email.message import EmailMessage
 from typing import Any
 
 import structlog
-from sqlalchemy import Select, and_, case, exists, false, select
+from sqlalchemy import Select, and_, case, exists, false, func, select
 
 from leads.models import Lead, LeadStatus, Outreach, Suppression, WebsiteStatus
 from leads.outreach.gmail_api import execute
+from leads.settings import Settings
 
 log = structlog.get_logger(__name__)
 
@@ -94,17 +96,64 @@ def create_draft(
     return draft
 
 
+def mailbox_room(service: Any, user: str, limit: int) -> int:
+    """Estimate how many more one-recipient drafts fit after existing drafts and recent sends."""
+    room = limit
+    users = service.users()
+    since = int(time.time()) - 86400
+    listings = (
+        (users.drafts(), "drafts", {}),
+        (users.messages(), "messages", {"labelIds": ["SENT"], "q": f"after:{since}"}),
+    )
+    for resource, key, filters in listings:
+        page = None
+        while room > 0:
+            response = execute(
+                resource.list(
+                    userId=user,
+                    maxResults=min(500, room),
+                    pageToken=page,
+                    fields=f"nextPageToken,{key}(id)",
+                    **filters,
+                )
+            )
+            room -= len(response.get(key, []))
+            page = response.get("nextPageToken")
+            if not page:
+                break
+    return max(room, 0)
+
+
 def create_daily_drafts(batch_size: int | None = None, *, dry_run: bool = False) -> dict[str, int]:
     """Write and save drafts for the best leads, up to the daily limit.
 
     ``dry_run`` writes the emails and prints them, without touching Gmail.
     """
     from leads.db import session_scope
-    from leads.outreach import drafts
-    from leads.outreach.ai import AiError
+    from leads.google_auth import gmail_service
+    from leads.outreach.drafts import check_account
     from leads.settings import get_settings
 
     settings = get_settings()
+    limit = settings.outreach.gmail_daily_send_limit
+    if dry_run or limit is None:
+        return _daily_batch(settings, batch_size, dry_run)
+    # Only one bulk job can allocate the mailbox's remaining room at a time.
+    with session_scope() as session:
+        if not session.scalar(select(func.pg_try_advisory_xact_lock(748305))):
+            return {"drafted": 0, "skipped": 0}
+        service = gmail_service(settings)
+        check_account(service, settings)
+        room = mailbox_room(service, settings.gmail_user_id, limit)
+        wanted = min(room, batch_size) if batch_size is not None else room
+        return _daily_batch(settings, wanted, dry_run=False)
+
+
+def _daily_batch(settings: Settings, batch_size: int | None, dry_run: bool) -> dict[str, int]:
+    from leads.db import session_scope
+    from leads.outreach import drafts
+    from leads.outreach.ai import AiError
+
     counts = {"drafted": 0, "skipped": 0}
     with session_scope() as session:
         room = settings.batch.drafts_per_day - drafts.drafted_today(session)

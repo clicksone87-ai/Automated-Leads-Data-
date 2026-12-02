@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from leads.models import WebsiteStatus
-from leads.outreach.gmail_drafts import build_mime, draft_priority
+from leads.outreach.gmail_drafts import build_mime, draft_priority, mailbox_room
 from leads.outreach.gmail_sync import followup_due_at, is_hard_bounce, is_opt_out
 from leads.outreach.templates import (
     MissingPlaceholderError,
@@ -19,6 +20,31 @@ from leads.outreach.templates import (
 )
 from leads.pipeline.sanctions import SdnEntry, load_sdn, match_sanctions
 from leads.settings import SenderSettings
+
+
+def test_mailbox_room_counts_all_pages_and_sent_mail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("leads.outreach.gmail_drafts.time.time", lambda: 100_000)
+    service = Mock()
+    users = service.users.return_value
+    drafts = users.drafts.return_value.list
+    drafts.return_value.execute.side_effect = [
+        {"drafts": [{"id": "a"}], "nextPageToken": "next"},
+        {"drafts": [{"id": "b"}]},
+    ]
+    sent = users.messages.return_value.list
+    sent.return_value.execute.return_value = {"messages": [{"id": "c"}]}
+    assert mailbox_room(service, "me", 5) == 2
+    assert drafts.call_args.kwargs["pageToken"] == "next"
+    assert sent.call_args.kwargs["labelIds"] == ["SENT"]
+    assert sent.call_args.kwargs["q"] == "after:13600"
+    assert sent.call_args.kwargs["maxResults"] == 3
+
+
+def test_full_draft_queue_has_no_room() -> None:
+    users = Mock()
+    users.drafts.return_value.list.return_value.execute.return_value = {"drafts": [{"id": "a"}]}
+    assert mailbox_room(Mock(users=lambda: users), "me", 1) == 0
+    users.messages.return_value.list.assert_not_called()
 
 
 def test_draft_priority_order() -> None:

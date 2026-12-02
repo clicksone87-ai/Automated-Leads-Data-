@@ -62,6 +62,7 @@ class WebsiteSettings(BaseModel):
 
 
 class OutreachSettings(BaseModel):
+    gmail_daily_send_limit: int | None = None
     followup_after_days: int = 6
     auto_drafts: bool = False
     default_language: str = "en"
