@@ -25,6 +25,7 @@ The sorted, filterable lead list is the **lead dashboard** (http://localhost:330
 replaces the Google Sheet from the original plan; no Google Sheet is used.
 
 To run it on an always-on server, follow [docs/server-setup.md](docs/server-setup.md).
+To move an existing installation to another Windows laptop, follow the [Windows migration guide](docs/windows-migration.md).
 
 Everything runs locally in Docker Compose: PostgreSQL 16 + PostGIS, the Prefect 3 server,
 a worker that serves the scheduled flows, a nightly backup container, and an optional
