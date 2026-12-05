@@ -50,9 +50,13 @@ def perform(name: str, prefs: dict[str, Any]) -> dict[str, Any]:
                         from leads.outreach.imap_mailbox import synchronize
 
                         counts = synchronize(box, mailbox_settings(box), name)
+                    elif name == "sent_sync":
+                        from leads.outreach.inventory import reconcile
+
+                        counts = reconcile(box.slot)
                     else:
                         counts = sync(settings=mailbox_settings(box), slot=box.slot, mode=name)
-                    if counts["failed"]:
+                    if counts.get("failed"):
                         raise RuntimeError("One or more threads failed synchronization")
                     current.last_sync, current.error = datetime.now(UTC), None
                     result[str(box.slot)] = counts

@@ -6,7 +6,7 @@ import base64
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 from typing import Any
 
 import structlog
@@ -155,6 +155,12 @@ def read_thread(messages: list[dict[str, Any]], recipient: str | None = None) ->
         if "DRAFT" in labels:
             continue
         if "SENT" in labels:
+            if recipient:
+                destinations = getaddresses(
+                    [value for field in ("To", "Cc", "Bcc") if (value := header(message, field))]
+                )
+                if recipient.casefold() not in {addr.casefold() for _, addr in destinations}:
+                    continue
             if state.sent_at is None:
                 state.sent_at = at
             state.sent_message_id = header(message, "Message-ID") or state.sent_message_id
@@ -266,12 +272,16 @@ def _sync_row(
     if lead is None or not row.gmail_thread_id:
         return
     if row.sent_at is None:
-        if not row.gmail_draft_id or _draft_exists(service, user, row.gmail_draft_id):
+        if not row.gmail_draft_id:
+            return
+        if _draft_exists(service, user, row.gmail_draft_id):
+            row.verified_at = now
             return
         state = read_thread(
             _thread(service, user, row.gmail_thread_id), row.recipient or lead.email
         )
         if state.sent_at is None:
+            row.stage = "deleted_draft"
             row.gmail_draft_id = None  # the draft was deleted instead of sent
             counts["deleted"] += 1
             return

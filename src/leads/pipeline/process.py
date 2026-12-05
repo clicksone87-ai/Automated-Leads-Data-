@@ -402,7 +402,9 @@ def _upsert_leads(session: Session, leads: Sequence[dict[str, Any]], chunk: int)
         changes[column.key] = case((moved, null()), else_=column)
     changes["updated_at"] = func.now()
     upsert = stmt.on_conflict_do_update(
-        index_elements=["lead_id"], set_=changes, where=Lead.status != "archived"
+        index_elements=["lead_id"],
+        set_=changes,
+        where=(Lead.status != "archived") & (Lead.status != "purged"),
     )
     for part in _chunks(leads, chunk):
         session.execute(upsert, list(part))
@@ -590,7 +592,7 @@ def write_matched_clusters(
         ids = {known_ids.get((r["source"], r["source_record_id"])) for r in group}
         # A lead whose records now fall into two clusters stays with the first of them.
         existing = [stored[i] for i in sorted(x for x in ids if x) if i not in claimed]
-        if any(e.status == "archived" for e in existing):
+        if any(e.status in ("archived", "purged") for e in existing):
             counts["previously_deleted"] += 1
             continue
         if not existing and not any(r.get("email") or r.get("phone_e164") for r in group):

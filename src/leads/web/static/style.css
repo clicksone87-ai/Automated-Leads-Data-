@@ -187,3 +187,5 @@ input,select,textarea,.btn{background:var(--surface);color:var(--ink);border-col
   #mobile-nav{display:block;max-width:65%;min-height:42px;color:#182d23;background:#edf6ee;border:0;padding:6px 10px;border-radius:4px}
   main{width:100%;min-width:0}.card{min-width:0}.filters input{max-width:100%}
 }
+
+.workflow-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px;margin-top:20px}.workflow-grid .card{padding:20px}.workflow-metrics{display:grid;grid-template-columns:1fr auto;gap:12px;margin:16px 0 0}.workflow-metrics dd{margin:0;font-weight:650;font-variant-numeric:tabular-nums}.workflow-metrics a{color:inherit}

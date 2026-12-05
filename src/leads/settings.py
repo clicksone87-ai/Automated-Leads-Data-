@@ -168,6 +168,8 @@ class Settings(BaseSettings):
     google_client_secret: SecretStr | None = None
     google_refresh_token: SecretStr | None = None
     gmail_user_id: str = "me"
+    postal_disclosure_countries: list[str] = ["US"]
+    outreach_postal_address: str = ""
     gmail_account: str | None = None  # drafts are refused in any other account
     groq_api_key: SecretStr | None = None
     gemini_api_key: SecretStr | None = None

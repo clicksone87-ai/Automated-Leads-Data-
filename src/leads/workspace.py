@@ -129,12 +129,14 @@ def next_lead(db: Session, job: str, prefs: dict[str, Any]) -> str | None:
             Lead.email_permission.is_not(None),
             Lead.country_iso2.is_not(None),
             Lead.country_iso2.not_in(prefs["disabled_countries"]),
-            Lead.country_iso2 != "US" if job == "drafts" else Lead.country_iso2.is_not(None),
             ~exists().where(Suppression.email_or_phone == Lead.phone_e164),
             generated if job == "drafts" else ~generated,
         )
         .with_only_columns(Lead.lead_id, Lead.country_iso2)
     )
+    settings = get_settings()
+    if job == "drafts" and not settings.outreach_postal_address.strip():
+        query = query.where(Lead.country_iso2.not_in(settings.postal_disclosure_countries))
     # Start at the country after the previous selection and wrap once.
     for where in (
         Lead.country_iso2 > cursor.get("country", ""),

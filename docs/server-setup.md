@@ -12,13 +12,17 @@ On a large upgraded database, run the following statement once after applying th
 ANALYZE leads (email_permission, whatsapp_permission, assessment_source, status, country_iso2, website_status);
 ```
 
-## Connect a mailbox
+## Mailbox and backend settings
 
-1. In Email Accounts, save the address and display name in an unused slot, with the slot initially disabled. Select Google OAuth or TLS IMAP.
-2. For Google, configure a desktop OAuth client using the existing private client file or private environment variables. Use Connect Google account in the dashboard on localhost. The callback verifies the account identity and writes the slot token in the private secrets directory. Slot one can use the original matching primary account credentials.
-3. For a domain mailbox supporting TLS IMAP with an app password, create `secrets/imap-N.json` where N is the slot. Supply string fields `email`, `host`, `password`, `drafts` and `sent` with the actual folder names. The optional `inbox` defaults to INBOX. Use port 993. Restrict file access to the operator and containers. The provider must retain Message-ID through manual sending for positive matching.
-4. Set the daily drafts, maximum pending draft inventory and operating budget for that account. Enable the slot. Each account keeps its own drafts and sync history. The service validates the provider mailbox on export. Its operating budget also considers messages outside the application. Configure budgets within the provider's actual allowance. [Google Workspace limits](https://support.google.com/a/answer/166852) · [Personal Gmail limits](https://support.google.com/mail/answer/22839)
-5. Record the business's channel-specific permission and verify the jurisdiction in the business record. Editing contact identity clears its permission. US mailbox export is blocked while the minimal creative lacks the required postal disclosure. The operator reviews other local requirements and WhatsApp consent before approval. [FTC commercial email guidance](https://www.ftc.gov/business-guidance/resources/can-spam-act-compliance-guide-business) · [WhatsApp Business Messaging Policy](https://business.whatsapp.com/policy)
+The primary Gmail account supports the existing private `GMAIL_ACCOUNT`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REFRESH_TOKEN` settings. A verified private primary-slot token takes precedence when present. When a configured primary is first initialized, its quotas inherit the existing account limits. Keep independent limits for any additional slot. The four additional slots can remain unused.
+
+The local application keeps its configuration endpoints for operators. `/api/accounts` returns the slots and their sync state. `/api/workspace` returns scheduling preferences, `/api/preferences` updates them, and `/api/profile` updates the catalog override. Local mutations require the dashboard's request header. These controls are outside the everyday sidebar.
+
+With sent synchronization enabled, the dashboard checks the Gmail inventory about every five minutes while running. The worker also reconciles enabled accounts. An unsuccessful connection preserves the last successful state and records an account error. Only Gmail-confirmed, unsent drafts appear in Email Drafts. Unrelated manual or demonstration drafts stay in Gmail. Review current provider allowances before setting account budgets. [Google Workspace limits](https://support.google.com/a/answer/166852)
+
+To enable export in jurisdictions requiring an extra postal disclosure, set a verified complete sender address privately in `OUTREACH_POSTAL_ADDRESS`. The backend list `POSTAL_DISCLOSURE_COUNTRIES` defaults to `["US"]`. The export appends the required disclosure separately below the campaign signature. Leave the address blank if it has not been verified. US businesses remain searchable and can be reviewed normally. Operators must verify channel permission and applicable requirements before addressed outreach. [FTC commercial email guidance](https://www.ftc.gov/business-guidance/resources/can-spam-act-compliance-guide-business) · [WhatsApp Business Messaging Policy](https://business.whatsapp.com/policy)
+
+The optional TLS IMAP adapter uses `secrets/imap-N.json` for slot N. Fields are `email`, `host`, `password`, `drafts` and `sent`. The optional `inbox` defaults to INBOX. Keep these private. A Google OAuth callback verifies an account before saving its token.
 
 ## Backups and rollback
 

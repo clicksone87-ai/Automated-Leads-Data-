@@ -45,7 +45,7 @@ function h(tag, props, ...kids) {
 }
 async function api(path, init) {
   const directory = !init && path.startsWith('leads?');
-  const cache = !init && (directory || ['overview','progress','workspace','country-work','accounts'].includes(path) || path.startsWith('activity/'));
+  const cache = !init && (directory || /^leads\/[^/?]+$/.test(path) || ['overview','progress','workspace','country-work','accounts'].includes(path) || path.startsWith('activity/'));
   const saved = pageCache.get(path);
   if(cache && saved && Date.now()-saved.time<(directory?60000:10000)) return saved.data;
   if(init?.method === 'POST') pageCache.clear();
@@ -102,48 +102,20 @@ function columns(rows, go) {
   })), h('div', { class: 'colx', 'aria-hidden': 'true' }, rows.map((r) => h('span', {}, r.key)))];
 }
 async function overviewPage() {
-  const [d, progress, workspace, distribution] = await Promise.all([api('overview'), api('progress'), api('workspace'), api('country-work')]);
-  const daily = table([
-    {label:'Today', get:r=>r[0]}, {label:'Completed', num:true, get:r=>num(r[1])}
-  ], [['Businesses processed',progress.processed],['Email drafts',progress.drafts],['Confirmed email sends',progress.sent],['WhatsApp prepared',progress.prepared],['WhatsApp contacted',progress.contacted],['Replies',progress.replies]]);
-  const goals = workspace.preferences;
-  const progressCard = h('div',{class:'card gap'},h('h2',{},'Daily workload'),daily,
-    h('p',{class:'muted'},'Remaining today · '+Math.max(0,goals.email_goal-progress.drafts)+' email · '+Math.max(0,goals.phone_goal-progress.prepared)+' phone'),
-    h('p',{class:'muted'},num(progress.month_processed)+' businesses with outreach prepared this month · 24 working days · 6 hours per day'));
-  if (d.pending) return [...head('Overview','The first database summary is being calculated.'),progressCard];
-  const t = d.totals;
-  const go = (f) => { location.hash = 'leads?' + new URLSearchParams(f); };
-  const stat = (value, label, note, f, tone, ico) => h('button', { class: 'stat t-' + tone, onclick: () => go(f) }, h('span', { class: 'ico' }, icon(ICON[ico])), h('b', {}, num(value)), h('span', {}, label), h('small', {}, note));
-  return [
-    ...head('Overview', 'Active contactable businesses · Updated ' + when(d.refreshed_at)),
-    d.troubles.length > 0 && h('div', { class: 'notice bad', role: 'alert' }, 'Needs attention:', h('ul', {}, d.troubles.map((x) => h('li', {}, x)))),
-    t.checked < t.total && h('div', { class: 'notice' }, num(t.checked) + ' of ' + num(t.total) + ' leads have had their website checked. Until then, “no website listed” means no source gave one, not that the business has none.'),
-    d.quality && h('p',{class:'muted'},num(d.quality.records)+' business records · '+num(d.quality.neither)+' without usable contact details · '+num(t.both)+' active with both email and phone'),
-    h('div', { class: 'stats' },
-      stat(t.total, 'All leads', d.countries.length + ' countries', {}, 'blue', 'all'),
-      stat(t.both, 'Email and phone', pct(t.both, t.total) + ' of active businesses', {email:'yes',phone:'yes'}, 'teal','date'),
-      stat(t.email, 'Have an email', pct(t.email, t.total) + ' of all', { email: 'yes' }, 'teal', 'mail'),
-      stat(t.phone, 'Have a phone', pct(t.phone, t.total) + ' of all', { phone: 'yes' }, 'orange', 'phone'),
-      stat(Object.values(distribution.remaining).reduce((a,b)=>a+b,0), 'Eligible leads', 'Permission recorded', {queue:'eligible'}, 'green', 'star')),
-    progressCard,
-    h('div', { class: 'card gap countries' }, h('h2', {}, 'Leads by country'), table([
-      { label: 'Country', get: (r) => h('button', { class: 'linkbtn', onclick: () => go({ country: r.key }) }, country(r.key)) },
-      { label: 'Leads', num: true, get: (r) => num(r.total) },
-      { label: 'Opening date known', num: true, get: (r) => num(r.dated) },
-      { label: 'Email', num: true, get: (r) => num(r.email) },
-      { label: 'Phone', num: true, get: (r) => num(r.phone) },
-      { label: 'Websites checked', num: true, get: (r) => num(r.checked) },
-      { label: 'Best leads', num: true, get: (r) => num(r.best) }], d.countries)),
-    h('div', { class: 'grid2' },
-      h('div', { class: 'card' }, h('h2', {}, 'Leads by opening year (date known)'), columns(d.years, (r) => go({ year: r.key }))),
-      h('div', { class: 'card t-teal' }, h('h2', {}, 'Leads by type of business'), hbars(d.categories, (r) => opts.categories[r.key] || r.key || 'Unknown', (r) => go({ category: r.key }))),
-      d.websites.length > 0 && h('div', { class: 'card' }, h('h2', {}, 'Website check results'), hbars(d.websites, (r) => WEB[r.key] || r.key, (r) => go({ website: r.key }), (r) => WEB_TONE[r.key])),
-      d.services && h('div',{class:'card'},h('h2',{},'Service opportunities'),hbars(d.services,r=>r.key,r=>go({service:r.key}))),
-      h('div', { class: 'card t-violet' }, h('h2', {}, 'Top cities'), hbars(d.cities, (r) => r.key, (r) => go({ city: r.key }))),
-      h('div', { class: 'card wide' }, h('h2', {}, 'Outreach'), h('div', { class: 'outs' },
-        [['Drafted', d.outreach.drafted, 'blue'], ['Sent', d.outreach.sent, 'violet'], ['Replied', d.outreach.replied, 'green'], ['Bounced', d.outreach.bounced, 'orange'], ['Opted out', d.opted_out, 'gray']]
-          .map(([label, n, tone]) => h('div', { class: 't-' + tone }, h('b', {}, num(n)), h('span', {}, label)))))),
-  ];
+  const d=await api('workflow-summary');
+  const group=(title,items)=>h('section',{class:'card'},h('h2',{},title),
+    h('dl',{class:'workflow-metrics'},items.map(([label,key,route])=>[
+      h('dt',{},route?h('a',{href:'#'+route},label):label),h('dd',{},num(d[key]))])));
+  return [h('h1',{},'Overview'),h('div',{class:'workflow-grid'},
+    group('Businesses',[['Original businesses','original'],['Remaining unprocessed','remaining','leads'],
+      ['Unique businesses processed','processed'],['Recycle Bin','bin','deleted']]),
+    group('Website opportunities',[['No website','no_site','no-site'],['Broken','broken','broken'],
+      ['Outdated','outdated','outdated'],['Working','working','working']]),
+    group('Outreach',[['Pending Gmail drafts','drafts','drafts'],['Confirmed sent emails','sent','sent'],
+      ['Remaining eligible phone leads','phone','phone'],['WhatsApp prepared','prepared','prepared'],
+      ['Confirmed WhatsApp contacts','contacted','contacted']]),
+    group('Workload',[['Processed today','today'],['Processed this month','month'],
+      ['Monthly goal','monthly_goal'],['Remaining monthly workload','monthly_remaining']]))];
 }
 
 // ---- leads
@@ -156,7 +128,7 @@ const PRESETS = [
 ];
 function leadsPage(params) {
   const [route] = location.hash.slice(1).split('?');
-  const f = { ...(leadScopes[route] || {}), ...Object.fromEntries(params) };
+  const f = { ...Object.fromEntries(params), ...(leadScopes[route] || {}) };
   const set = (change) => {
     const next = { ...f, ...change };
     if (!('page' in change)) { delete next.page; delete next.cursor; delete next.reverse; }
@@ -176,13 +148,6 @@ function leadsPage(params) {
     route === 'phone' && h('div',{class:'bar'},saveButton('Next eligible phone lead',async()=>{
       const result=await post('daily-phone');if(!result.lead_id) throw Error('No eligible phone lead remains within today’s goal.');
       await openLead(result.lead_id);
-    })),
-    route === 'deleted' && h('div',{class:'card gap'},h('h2',{},'Uncontactable records'),saveButton('Review cleanup batch',async()=>{
-      const preview=await api('cleanup');
-      if(!preview.count){alert('No uncontactable records qualify for deletion.');return;}
-      if(confirm('Permanently delete these '+preview.count+' records without usable contacts or outreach history? Source exclusions will be retained.')) {
-        await post('cleanup',{...preview,confirmed:true});await show();
-      }
     })),
     route === 'leads' && h('div', { class: 'presets' }, PRESETS.map(([label, p]) => h('button', { class: 'btn', 'aria-pressed': String(same(p)), onclick: () => { location.hash = 'leads?' + new URLSearchParams(p); } }, label))),
     h('div', { class: 'filters' },
@@ -217,14 +182,14 @@ function leadTable(d, f, set) {
       h('button',{class:'btn', disabled:!d.next, onclick:()=>set({page:d.page+1,cursor:d.next,reverse:''})}, 'Next'), ' ',
       h('a', { class: 'btn', href: '/api/leads.csv?' + new URLSearchParams(rest), download: 'leads.csv' }, 'Download CSV')));
   return [pager(), h('div', { class: 'tablewrap' }, h('table', {},
-    h('thead', {}, h('tr', {}, ['Business', 'Location', 'Service', 'Email', 'Phone', 'Website', 'Outreach'].map((t) => h('th', { scope: 'col' }, t)))),
+    h('thead', {}, h('tr', {}, ['Business', 'Location', 'Service', 'Email', 'Phone', 'Website', 'Outreach', 'Action'].map((t) => h('th', { scope: 'col' }, t)))),
     h('tbody', {}, d.leads.map((r) => h('tr', { class: 'click', onclick: (e) => { if (!e.target.closest('a,button')) openLead(r.lead_id); } },
       h('td', { class: 'name' }, h('button', { class: 'linkbtn strong', onclick: () => openLead(r.lead_id) }, r.name), h('div', {}, chip(opts.categories[r.category_group] || 'Other', GROUP_TONE[r.category_group]))),
       h('td', {}, r.city || h('span', { class: 'muted' }, '—'), h('small', {}, country(r.country_iso2))),
       h('td', {}, r.service),
       h('td', {}, r.email ? h('button', { class: 'linkbtn clip', title: 'Email ' + r.email, onclick: () => openEmail(r.lead_id, r.name) }, r.email) : h('span', { class: 'muted' }, '—')),
       h('td', {}, r.phone_e164 ? phoneLink(r.lead_id, r.name, r.phone_e164) : h('span', { class: 'muted' }, '—')),
-      h('td', {}, siteCell(r), h('div', {}, webChip(r))),h('td',{},r.draft_status||r.contact_status||'New',h('small',{},r.mailbox||''))))))), pager()];
+      h('td', {}, siteCell(r), h('div', {}, webChip(r))),h('td',{},r.draft_status||r.contact_status||'New',h('small',{},r.mailbox||'')),h('td',{},deleteButton(r))))))), pager()];
 }
 
 // ---- side panel
@@ -259,7 +224,8 @@ async function loadPanel(title, path, build) {
   catch (e) { if (mine === panelRequest) showPanel(panelHead(title), h('p', { class: 'err' }, e.message)); }
 }
 function openLead(id) {
-  return loadPanel('Lead', 'leads/' + encodeURIComponent(id), (d) => {
+  const cached=[...pageCache.values()].reverse().flatMap(entry=>entry.data?.leads||[]).find(row=>row.lead_id===id);
+  return loadPanel(cached?.name||'Business', 'leads/' + encodeURIComponent(id), (d) => {
     const row = (label, value) => value && [h('dt', {}, label), h('dd', {}, value)];
     const socials = Object.entries(d.socials || {}).filter(([, v]) => typeof v === 'string');
     return [
@@ -385,20 +351,60 @@ function leadControls(d) {
   }));
   if(d.email) box.append(action('Email permission',()=>permission('email')));
   if(d.phone_e164||d.whatsapp_number) box.append(action('WhatsApp permission',()=>permission('whatsapp')));
-  if(d.status!=='archived') box.append(action('Delete lead',async()=>{
-    if(!confirm('Remove '+d.name+' from active work and exclude it from future imports?'))return;
-    await post(path+'/archive'); closePanel(); await show();
-  }));
+  if(d.status!=='archived' && d.status!=='purged') box.append(deleteButton(d));
   return [box,msg];
 }
-async function activityPage(key) {
-  const rows=await api('activity/'+key);
-  return [h('h1',{},routeTitle(key)),rows.length?table([
-    {label:'Business',get:r=>h('button',{class:'linkbtn',onclick:()=>openLead(r.lead_id)},r.name)},
-    {label:'Channel',get:r=>r.channel},{label:'Recipient',get:r=>r.recipient},
-    {label:'Mailbox',get:r=>r.mailbox||'—'},{label:'Prepared',get:r=>when(r.drafted_at)},
-    {label:'Sent',get:r=>when(r.sent_at)},{label:'Reply',get:r=>when(r.replied_at)}
-  ],rows):empty('No businesses in this section yet.')];
+function actionButton(label, fn) {
+  return h('button',{class:'btn',onclick:async e=>{
+    const button=e.currentTarget;button.disabled=true;
+    try {await fn();} catch(err){alert(err.message);} finally{button.disabled=false;}
+  }},label);
+}
+function deleteButton(row) {
+  return actionButton('Delete',async()=>{
+    if(!confirm('Move '+row.name+' to the Recycle Bin for 72 hours?'))return;
+    await post('leads/'+encodeURIComponent(row.lead_id)+'/archive');closePanel();await show();
+  });
+}
+function historyControls(key,params,previous,next) {
+  const change=patch=>{
+    const values=new URLSearchParams(params);
+    for(const [k,v] of Object.entries(patch)) v?values.set(k,v):values.delete(k);
+    location.hash=key+'?'+values;
+  };
+  const input=h('input',{type:'search',value:params.get('q')||'','aria-label':'Search businesses',placeholder:'Search name or email',
+    oninput:e=>{const q=e.target.value;clearTimeout(debounce);debounce=setTimeout(()=>change({q,before:null,after:null}),300);}});
+  return h('div',{class:'bar'},input,h('select',{'aria-label':'Country',onchange:e=>change({country:e.target.value,before:null,after:null})},
+    h('option',{value:''},'All countries'),opts.countries.map(x=>h('option',{value:x,selected:x===params.get('country')},country(x)))),
+    h('span',{},h('button',{class:'btn',disabled:!previous,onclick:()=>change({after:previous,before:null})},'Previous'),' ',
+    h('button',{class:'btn',disabled:!next,onclick:()=>change({before:next,after:null})},'Next')));
+}
+async function activityPage(key,params) {
+  const d=await api('activity/'+key+'?'+new URLSearchParams({...Object.fromEntries(params),paged:'true'}));
+  const cols=[{label:'Business',get:r=>h('button',{class:'linkbtn',onclick:()=>openLead(r.lead_id)},r.name)},
+    {label:'Country',get:r=>country(r.country_iso2)},{label:['prepared','contacted'].includes(key)?'Phone':'Email',get:r=>r.recipient},
+    {label:'Website',get:r=>r.website?safeLink(r.website,r.website):'None listed'},
+    {label:'Recommended service',get:r=>r.service},
+    {label:['sent','contacted'].includes(key)?'Contacted':'Prepared',get:r=>when(['sent','contacted'].includes(key)?r.sent_at:r.drafted_at)}];
+  if(key==='drafts')cols.push({label:'Draft',get:r=>r.gmail_message_id?
+    safeLink('https://mail.google.com/mail/u/?authuser='+encodeURIComponent(r.mailbox)+'#drafts/'+encodeURIComponent(r.gmail_message_id),'Open draft'):' '});
+  cols.push({label:'Action',get:deleteButton});
+  return [h('h1',{},routeTitle(key)),historyControls(key,params,d.previous,d.next),d.rows.length?table(cols,d.rows):empty('No businesses in this section.')];
+}
+async function recyclePage(params) {
+  const d=await api('leads?'+new URLSearchParams({...Object.fromEntries(params),queue:'deleted'}));
+  const move=cursor=>{location.hash='deleted?'+new URLSearchParams(cursor);};
+  const command=(r,restore)=>actionButton(restore?'Restore':'Permanently delete',async()=>{
+    if(!restore && !confirm('Permanently delete the business data for '+r.name+'?'))return;
+    await post('leads/'+encodeURIComponent(r.lead_id)+(restore?'/restore':'/purge'),restore?{}:{confirmed:true});await show();
+  });
+  return [h('h1',{},'Recycle Bin'),d.leads.length?table([
+    {label:'Business',get:r=>r.name},{label:'Country',get:r=>country(r.country_iso2)},
+    {label:'Contact',get:r=>[r.email,r.phone_e164].filter(Boolean).join(' · ')},
+    {label:'Deleted',get:r=>when(r.deleted_at)},{label:'Time left',get:r=>Math.max(0,Math.ceil((Date.parse(r.deleted_at)+72*3600000-Date.now())/60000))+' min'},
+    {label:'Actions',get:r=>h('span',{},command(r,true),' ',command(r,false))}],d.leads):empty('The Recycle Bin is empty.'),
+    h('div',{class:'bar'},h('button',{class:'btn',disabled:!d.previous,onclick:()=>move({page:d.page-1,cursor:d.previous,reverse:'true'})},'Previous'),
+    h('button',{class:'btn',disabled:!d.next,onclick:()=>move({page:d.page+1,cursor:d.next})},'Next'))];
 }
 const inputField=(label,value,type='text')=>{
   const input=h('input',{type,value:value??'',min:type==='number'?0:undefined});
@@ -463,12 +469,13 @@ async function settingsPage() {
     h('details',{},h('summary',{},'Edit service descriptions'),h('div',{class:'filters'},services.map(x=>x.el))),
     saveButton('Save company settings',async()=>post('profile',{...Object.fromEntries(info.map(x=>[x.key,x.key==='price'?Number(x.input.value):x.input.value])),services:Object.fromEntries(services.map(x=>[x.key,x.input.value.split('\n').filter(Boolean)]))})))];
 }
-const leadScopes = {'no-site':{website:'no_site'},broken:{website:'broken'},outdated:{website:'outdated'},working:{website:'working'},phone:{phone:'yes'},deleted:{queue:'deleted'}};
+const leadScopes = {'no-site':{website:'no_site'},broken:{website:'broken'},outdated:{website:'outdated'},working:{website:'working'},phone:{phone:'yes',queue:'phone'},deleted:{queue:'deleted'}};
 const routeTitle = key=>document.querySelector('#nav a[href="#'+key+'"]')?.textContent || 'All Leads';
 const PAGES = {overview:overviewPage, leads:leadsPage, optouts:optoutsPage,
   countries:countriesPage, accounts:accountsPage, automation:automationPage, settings:settingsPage};
 for(const key of Object.keys(leadScopes)) PAGES[key]=leadsPage;
-for(const key of ['drafts','sent','prepared','contacted','replies']) PAGES[key]=()=>activityPage(key);
+for(const key of ['drafts','sent','prepared','contacted','replies']) PAGES[key]=params=>activityPage(key,params);
+PAGES.deleted=recyclePage;
 let request = 0;
 let current = null;
 async function show() {
@@ -483,12 +490,12 @@ async function show() {
   for (const a of document.querySelectorAll('#nav a')) a.hash === '#' + key ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
   if (key !== current && !main.childElementCount) main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
   try {
-    opts ??= await api('options');
+    if (key!=='overview') opts ??= await api('options');
     const kids = await PAGES[key](new URLSearchParams(effective));
     if (mine !== request) return;
     main.replaceChildren(...kids.flat(Infinity).filter(Boolean));
     if (key !== current) scrollTo(0, 0);
-    if (focusedSearch && key === current) {const input=main.querySelector('input[type=search]');input?.focus();input?.setSelectionRange(input.value.length,input.value.length);}
+    if (focusedSearch && key === current) {const input=main.querySelector('input[type=search]');if(input){input.focus();input.setSelectionRange(input.value.length,input.value.length);}}
     current = key;
   } catch (e) { if (mine === request) main.replaceChildren(h('p', { class: 'err' }, e.message), h('button', { class: 'btn', onclick: show }, 'Try again')); }
 }
@@ -499,5 +506,6 @@ for(const label of document.querySelectorAll('#nav strong')){
   mobileNav.append(group);
 }
 mobileNav.addEventListener('change',()=>{location.hash=mobileNav.value;});
+setInterval(()=>{if(!document.hidden && ['overview','deleted','drafts','sent','prepared','contacted','phone','leads','no-site','broken','outdated','working'].includes(current) && panel.hidden && !main.contains(document.activeElement)){pageCache.clear();show();}},30000);
 addEventListener('hashchange', show);
 show();

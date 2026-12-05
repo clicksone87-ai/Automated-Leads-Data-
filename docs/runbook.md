@@ -2,13 +2,13 @@
 
 ## Check service health
 
-Open the dashboard, then Automation. A running worker updates its heartbeat each minute. Check the most recent completed workspace-tick in Prefect. The statistics deployment runs at 01:00 in the configured timezone. Settings can request an on-demand refresh. [Dashboard](http://localhost:3300) · [Prefect](http://localhost:4200)
+The local /api/workspace endpoint includes a worker heartbeat updated each minute. Check the most recent completed workspace-tick in Prefect. The statistics deployment runs at 01:00 in the configured timezone. The local statistics endpoint supports an on-demand refresh. [Dashboard](http://localhost:3300) · [Prefect](http://localhost:4200)
 
 Use `docker compose --profile automation ps` to inspect containers and `docker compose logs --tail 50 worker` to diagnose a delayed heartbeat. Review logs locally because connector errors can include private details. A healthy dispatcher may have zero work when operations are disabled, a goal is zero, no eligible lead exists or a provider is cooling down.
 
 ## Collection and outreach
 
-Enable collection and existing-business refresh independently. Their next due dates use the last successful operation. A partial source failure is recorded. The remaining sources can still contribute records. Check the latest collection counts and errors in Automation. Review and approve contact channels separately. Daily goals, confirmed free providers and mailbox capacity govern automatic preparation.
+Enable collection and existing-business refresh independently. Their next due dates use the last successful operation. A partial source failure is recorded. The remaining sources can still contribute records. Check collection results in Prefect or the local workspace endpoint. Review and approve contact channels separately. Daily goals, confirmed free providers and mailbox capacity govern automatic preparation.
 
 A draft belongs to its creating account. Review it in that mailbox. After a failed provider acknowledgment, check for an existing draft before releasing any local reservation. The worker checks sent messages and replies through separately enabled switches. Follow-up drafting is disabled. Use the Phone Leads queue to prepare WhatsApp and explicitly record the manual contact outcome.
 

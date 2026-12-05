@@ -153,9 +153,9 @@ def review(key: str, body: Review, db: DB) -> dict[str, bool]:
 @router.post("/leads/{key}/archive")
 def archive(key: str, db: DB) -> dict[str, bool]:
     lock_leads(db)
-    lead = business(db, key)
-    exclude(db, [lead.lead_id])
-    lead.status = "archived"
+    from leads.web.workflow import recycle
+
+    recycle(db, key)
     return {"archived": True}
 
 
@@ -283,43 +283,83 @@ def phone(key: str, payload: PhoneAction, db: DB) -> dict[str, Any]:
 
 
 @router.get("/activity/{view}")
-def activity(view: str, db: DB) -> list[dict[str, Any]]:
-    criteria = {
-        "drafts": (
-            Outreach.channel == "email",
-            Outreach.gmail_draft_id.is_not(None),
-            Outreach.sent_at.is_(None),
-        ),
+def activity(
+    view: str,
+    db: DB,
+    before: int = 0,
+    after: int = 0,
+    q: str = "",
+    country: str = "",
+    paged: bool = False,
+) -> Any:
+    from leads.web.queries import _like
+    from leads.web.workflow import pending_email, prepared_phone
+
+    conditions = {
+        "drafts": (pending_email(),),
         "sent": (Outreach.channel == "email", Outreach.sent_at.is_not(None)),
-        "prepared": (
-            Outreach.channel == "whatsapp",
-            Outreach.prepared_body.is_not(None),
-            Outreach.sent_at.is_(None),
-            Outreach.stage != "unreachable",
-        ),
+        "prepared": (prepared_phone(),),
         "contacted": (Outreach.channel == "whatsapp", Outreach.sent_at.is_not(None)),
         "replies": (Outreach.replied_at.is_not(None),),
     }
-    if view not in criteria:
+    if view not in conditions:
         raise HTTPException(404, "Unknown view")
+    latest = (
+        select(func.max(Outreach.id))
+        .where(*conditions[view])
+        .group_by(Outreach.lead_id)
+        .correlate(None)
+    )
     stmt = (
         select(
+            Outreach.id,
             Lead.lead_id,
             Lead.name,
+            Lead.country_iso2,
+            Lead.website,
+            Lead.category,
+            Lead.website_status,
             Outreach.channel,
             Outreach.recipient,
             Mailbox.email.label("mailbox"),
+            Outreach.gmail_message_id,
             Outreach.drafted_at,
             Outreach.sent_at,
             Outreach.replied_at,
         )
-        .join(Outreach, Lead.lead_id == Outreach.lead_id)
+        .select_from(Outreach)
+        .join(Lead, Lead.lead_id == Outreach.lead_id)
         .outerjoin(Mailbox, Mailbox.slot == Outreach.mailbox_id)
-        .where(*criteria[view])
-        .order_by(Outreach.id.desc())
-        .limit(200)
+        .where(Lead.status.not_in(("archived", "purged")), Outreach.id.in_(latest))
     )
-    return [dict(r) for r in db.execute(stmt).mappings()]
+    if q.strip():
+        term = _like(q.strip()[:100])
+        stmt = stmt.where(Lead.name.ilike(term) | Outreach.recipient.ilike(term))
+    if country:
+        stmt = stmt.where(Lead.country_iso2 == country.upper())
+    if before:
+        stmt = stmt.where(Outreach.id < before)
+    if after:
+        stmt = stmt.where(Outreach.id > after)
+    rows = [
+        dict(r)
+        for r in db.execute(
+            stmt.order_by(Outreach.id.asc() if after else Outreach.id.desc()).limit(51)
+        ).mappings()
+    ]
+    more = len(rows) > 50
+    rows = rows[:50]
+    if after:
+        rows.reverse()
+    for r in rows:
+        r["service"] = campaign.recommend(r["category"], r["website_status"], r["website"])
+    if not paged:
+        return rows
+    return {
+        "rows": rows,
+        "next": rows[-1]["id"] if rows and (more or after) else None,
+        "previous": rows[0]["id"] if rows and (before or (after and more)) else None,
+    }
 
 
 @router.get("/progress")
@@ -449,6 +489,7 @@ def cleanup_keys(db: Session, lock: bool = False) -> list[str]:
     stmt = (
         select(Lead.lead_id)
         .where(
+            Lead.status == "active",
             text(f"({CONTACT_SQL}) IS NOT TRUE"),
             ~exists().where(Outreach.lead_id == Lead.lead_id),
             ~exists().where(GeneratedEmail.lead_id == Lead.lead_id),
@@ -509,3 +550,35 @@ def update_statistics(background: BackgroundTasks) -> dict[str, bool]:
 
     background.add_task(refresh)
     return {"queued": True}
+
+
+@router.get("/workflow-summary")
+def workflow_summary(db: DB) -> dict[str, Any]:
+    from sqlalchemy import text
+
+    from leads.web.workflow import summary
+
+    db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+    return summary(db)
+
+
+@router.post("/leads/{key}/restore")
+def restore_business(key: str, db: DB) -> dict[str, bool]:
+    from leads.web.workflow import restore_or_purge
+
+    lock_leads(db)
+    restore_or_purge(db, key, True)
+    return {"restored": True}
+
+
+class PurgeConfirmation(BaseModel):
+    confirmed: Literal[True]
+
+
+@router.post("/leads/{key}/purge")
+def purge_business(key: str, value: PurgeConfirmation, db: DB) -> dict[str, bool]:
+    from leads.web.workflow import restore_or_purge
+
+    lock_leads(db)
+    restore_or_purge(db, key, False)
+    return {"purged": True}

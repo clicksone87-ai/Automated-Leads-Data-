@@ -13,22 +13,20 @@ docker compose run --rm --no-deps app alembic upgrade head
 docker compose up -d --no-deps app
 ```
 
-Open the dashboard on this computer. On a fresh database, use Settings → Refresh database statistics to build the first snapshot. Large installations can take several minutes. [Dashboard](http://localhost:3300)
+Open the dashboard on this computer. Overview reads transactionally maintained database totals and current outreach records. [Dashboard](http://localhost:3300)
 
-## Operate the workspace
+## Use the dashboard
 
-- **All Leads** lists active businesses with a usable contact. Use the website queues and country filters to select opportunities. Open a business to review its assessment, source, contact permission and history.
-- **Email Accounts** has five independent slots. Save each address and provider first. For Google, select Connect Google account and authorize the displayed address using a private desktop OAuth client. For TLS IMAP, configure the slot's private file. The setup guide covers both methods. Set each mailbox's draft, inventory and operating limits before enabling it.
-- **Settings** holds the daily email and phone goals and the confirmed free provider order. Confirm the account's free billing arrangement before entering its name. Groq, Gemini and free OpenRouter routes are supported. An exhausted provider can yield to the next configured provider. Goals start at zero.
-- **Company and service catalog** contains fourteen services. The initial fixed price is USD 100 per agreed service. Edit the price, portfolio links and catalog in Settings. The shipped defaults live in `config/campaign.json`. An operator save creates a private `data/campaign.json` override.
-- **Automation** has separate switches for collection, refresh, website checks, AI preparation, mailbox drafts, sent sync and reply sync. The dispatcher checks once per minute. Collection and refresh use the last successful run plus the configurable 45-day interval. Pausing stops admission of new work. A running operation can finish.
-- **Phone Leads** supports channel-specific permission, message review, copy, opening WhatsApp, and manual contact and reply confirmation. Opening a chat does not record a send. Email activity uses confirmed mailbox events. Country rotation persists between sessions.
-- **Deleted Leads** retains archived businesses and history. Known source identities are excluded from later import. The cleanup preview and its explicit confirmation are separate operations.
-- **Statistics** use saved database snapshots. Activity and the scheduler heartbeat update separately. Monthly planning uses 24 days of six hours. The remaining workload uses your configured goals.
+- **All Leads and the website queues** show remaining contactable businesses. A successful mailbox draft, prepared WhatsApp message or confirmed send removes that business from remaining work. A business counts once across channels and stages. Local AI copy and failed drafts have no effect.
+- **Email Drafts** shows tracked drafts confirmed in the owning Gmail account. **Sent Emails** shows mailbox-confirmed sends. Read-only synchronization reconciles externally deleted drafts and returns eligible businesses to review. Opening a sample draft with no recipient in Gmail has no effect on the lead database.
+- **Phone Leads** requires a usable number and recorded channel permission. Review and edit the text before opening WhatsApp. Confirm contact manually after actually sending. The prepared and contacted sections preserve that distinction.
+- **Recycle Bin** retains deliberately deleted businesses for 72 hours from the recorded deletion time. Restore recovers the previous stage. Permanent removal clears business details and retains stable exclusion keys and communication history. Legacy archives have no automatic expiry.
+- **Overview** distinguishes original, remaining and uniquely processed businesses. Its monthly workload uses 24 six-hour days and the configured daily goals. Goal zero means that a workload has yet to be configured.
+- The primary mailbox reuses its private Google credentials. Four additional slots, provider preferences, the fourteen-service catalog, fixed USD 100 price, country rotation, and independent 45-day collection and refresh controls remain available in the backend. [Configuration and recovery](docs/server-setup.md)
 
 ## Run the worker and scheduler
 
-On Windows, run `.\scripts\start-today.ps1` from an account that can use Docker Desktop. The script starts Prefect and its worker, gives both containers a Karachi midnight deadline and disables automatic restarts for the dated session. Review the heartbeat in Automation or the runs in Prefect. [Prefect](http://localhost:4200)
+On Windows, run `.\scripts\start-today.ps1` from an account that can use Docker Desktop. The script starts Prefect and its worker, gives both containers a Karachi midnight deadline and disables automatic restarts for the dated session. Review scheduled runs in Prefect. [Prefect](http://localhost:4200)
 
 For an ongoing session, run `docker compose --profile automation up -d prefect-server worker`. The saved job switches govern actual processing. Stop both with `docker compose --profile automation stop worker prefect-server`. Dashboard and database operation are independent.
 

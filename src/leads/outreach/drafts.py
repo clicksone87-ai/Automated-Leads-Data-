@@ -79,7 +79,14 @@ def blockers(session: Session, lead: Lead, settings: Settings) -> list[str]:
         select(
             exists().where(
                 (Outreach.lead_id == lead.lead_id)
-                | ((Outreach.recipient == email) & (Outreach.recipient != ""))
+                | ((Outreach.recipient == email) & (Outreach.recipient != "")),
+                ~(
+                    (Outreach.stage == "deleted_draft")
+                    & (Outreach.lead_id == lead.lead_id)
+                    & (Outreach.recipient == email)
+                    & Outreach.sent_at.is_(None)
+                    & ~Outreach.opted_out
+                ),
             )
         )
     ):
@@ -254,11 +261,16 @@ def _export(
             raise DraftError(" ".join(found))
         recipient = str(lead.email).strip().lower()
         name, country = lead.name, lead.country_iso2
-        if not country or country == "US":
-            raise DraftError(
-                "Mailbox export requires a reviewed jurisdiction and its required disclosures. "
-                "This campaign has no US postal disclosure."
-            )
+        if not country:
+            raise DraftError("Review the destination jurisdiction before mailbox export.")
+        disclosure = ""
+        if country in settings.postal_disclosure_countries:
+            address = settings.outreach_postal_address.strip()
+            if len(address) < 8 or any(
+                x in address.casefold() for x in ("placeholder", "your address")
+            ):
+                raise DraftError("Configure the verified postal disclosure before mailbox export.")
+            disclosure = "Sender postal address: " + address
         box = available_mailbox(session, settings)
         if box is None:
             raise DraftError("Configure an authorized mailbox and check its operating limits.")
@@ -320,22 +332,30 @@ def _export(
                 or (latest.email or "").strip().lower() != recipient
             ):
                 raise DraftError("The lead's eligibility changed. Review it again.")
-            row = Outreach(
-                lead_id=lead_id,
-                channel="email",
-                stage="reserving",
-                recipient=recipient,
-                mailbox_id=slot,
-                drafted_at=None,
+            row = session.scalar(
+                select(Outreach)
+                .where(
+                    Outreach.lead_id == lead_id,
+                    Outreach.channel == "email",
+                    Outreach.stage == "deleted_draft",
+                    Outreach.recipient == recipient,
+                    Outreach.sent_at.is_(None),
+                    ~Outreach.opted_out,
+                )
+                .with_for_update()
             )
-            session.add(row)
+            if row is None:
+                row = Outreach(lead_id=lead_id, channel="email", recipient=recipient)
+                session.add(row)
+            row.stage, row.mailbox_id, row.drafted_at = "reserving", slot, None
+            row.verified_at, row.gmail_message_id, row.gmail_thread_id = None, None, None
             session.flush()
             row_id = row.id
     except IntegrityError as exc:
         raise DraftError("A draft already exists for this lead or this address.") from exc
 
     try:
-        mime = build_mime(recipient, subject, body)
+        mime = build_mime(recipient, subject, body + ("\n\n" + disclosure if disclosure else ""))
         if imap:
             draft = imap_mailbox.append(box, settings, mime)
         else:
@@ -357,6 +377,8 @@ def _export(
             .values(
                 drafted_at=datetime.now(UTC),
                 stage=Stage.FIRST,
+                verified_at=datetime.now(UTC),
+                gmail_message_id=draft.get("message", {}).get("id"),
                 gmail_draft_id=draft["id"],
                 gmail_thread_id=draft.get("message", {}).get("threadId"),
             )

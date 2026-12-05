@@ -310,3 +310,129 @@ def test_country_rotation_and_due_dates(client: TestClient) -> None:
         ]
     with db.session_scope() as s:
         assert next_lead(s, "ai", {**prefs, "disabled_countries": ["FR"]}) == "eligible-GB"
+
+
+def test_confirmed_work_recycling_and_expiration(client: TestClient) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+
+    from leads.models import ImportExclusion, Mailbox, Outreach
+    from leads.web.workflow import purge_expired
+
+    headers = {"X-Requested-With": "leads"}
+    now = datetime.now(UTC)
+    with db.session_scope() as session:
+        session.add(Mailbox(slot=1, provider="gmail", email="owner@fixture.example"))
+        session.flush()
+        session.add(
+            Outreach(
+                lead_id="a",
+                channel="email",
+                stage="first",
+                mailbox_id=1,
+                recipient="cafe@fixture.example",
+                drafted_at=now,
+                gmail_draft_id="fixture",
+            )
+        )
+    def ids() -> set[str]:
+        return {r["lead_id"] for r in client.get("/api/leads").json()["leads"]}
+
+    assert "a" in ids()
+    assert not client.get("/api/activity/drafts?paged=true").json()["rows"]
+    with db.session_scope() as session:
+        row = session.scalars(select(Outreach)).one()
+        row.verified_at = now
+    assert "a" not in ids()
+    assert len(client.get("/api/activity/drafts?paged=true").json()["rows"]) == 1
+    with db.session_scope() as session:
+        session.scalars(select(Outreach)).one().sent_at = now
+    assert "a" not in ids()
+    assert not client.get("/api/activity/drafts").json()
+    assert len(client.get("/api/activity/sent").json()) == 1
+    assert client.post("/api/leads/a/archive", headers=headers).is_success
+    assert not client.get("/api/activity/sent").json()
+    assert client.post("/api/leads/a/restore", headers=headers).is_success
+    assert "a" not in ids()
+    assert len(client.get("/api/activity/sent").json()) == 1
+    assert client.post("/api/leads/a/archive", headers=headers).is_success
+    with db.session_scope() as session:
+        session.get_one(Lead, "a").deleted_at = now - timedelta(hours=72, seconds=1)
+        session.get_one(Lead, "c").status = "archived"
+    assert client.post("/api/leads/a/restore", headers=headers).status_code == 410
+    with db.session_scope() as session:
+        assert purge_expired(session) == 1
+        assert session.get_one(Lead, "a").email is None
+        assert session.get_one(Lead, "c").status == "archived"
+        assert session.scalars(select(Outreach)).one().sent_at == now
+        assert session.get(ImportExclusion, ("lead_id", "a"))
+
+
+def test_outreach_history_beyond_two_hundred(client: TestClient) -> None:
+    from datetime import UTC, datetime
+
+    from leads.models import Outreach
+
+    with db.session_scope() as session:
+        for i in range(212):
+            key = f"test-{i}"
+            session.add(Lead(lead_id=key, name=f"Fixture {i}", country_iso2="US"))
+            session.add(
+                Outreach(lead_id=key, channel="email", stage="first", sent_at=datetime.now(UTC))
+            )
+    path = "/api/activity/sent?paged=true&country=US&q=fixture"
+    page = client.get(path).json()
+    seen = {r["id"] for r in page["rows"]}
+    while page["next"]:
+        page = client.get(path + "&before=" + str(page["next"])).json()
+        current = {r["id"] for r in page["rows"]}
+        assert not current & seen
+        seen.update(current)
+    assert len(seen) == 212
+
+
+def test_counts_track_business_identity_and_directory_changes(client: TestClient) -> None:
+    from datetime import UTC, datetime
+    from pathlib import Path
+    from runpy import run_path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from leads.models import Mailbox, Outreach
+    from leads.web.workflow import recycle, restore_or_purge, summary
+
+    migration = run_path(str(Path(__file__).parents[1] / "migrations/versions/0010_remaining.py"))
+    with db.session_scope() as s:
+        with Operations.context(MigrationContext.configure(s.connection())):
+            migration["install_counts"]()
+        baseline = summary(s)
+        now = datetime.now(UTC)
+        s.add(Mailbox(slot=1, provider="gmail"))
+        s.flush()
+        o = Outreach(lead_id="a", channel="email", stage="reserving", mailbox_id=1)
+        s.add(o)
+        s.flush()
+        assert summary(s)["remaining"] == baseline["remaining"]
+        o.stage, o.gmail_draft_id, o.verified_at, o.drafted_at = "first", "id", now, now
+        s.flush()
+        for sent in (False, True):
+            if sent:
+                o.sent_at = now
+                s.flush()
+            totals = summary(s)
+            assert totals["remaining"] == baseline["remaining"] - 1
+            assert totals["processed"] == 1 and totals["today"] == 1
+            assert totals["drafts"] == int(not sent) and totals["sent"] == int(sent)
+        recycle(s, "a")
+        s.flush()
+        assert summary(s)["bin"] == 1
+        restore_or_purge(s, "a", True)
+        s.flush()
+        assert summary(s)["remaining"] == baseline["remaining"] - 1
+        s.add(Lead(lead_id="recent", name="Fresh business", email="info@fixture.example"))
+        s.flush()
+        assert summary(s)["original"] == baseline["original"] + 1
+        assert summary(s)["remaining"] == baseline["remaining"]
+        s.rollback()

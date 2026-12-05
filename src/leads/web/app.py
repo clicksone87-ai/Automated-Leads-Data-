@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
+import logging
 import re
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -32,7 +35,33 @@ STATIC = Path(__file__).parent / "static"
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _CSP = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'"
 
-app = FastAPI(title="Lead dashboard", docs_url=None, redoc_url=None, openapi_url=None)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    from leads.web.maintenance import maintain
+
+    async def loop() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(maintain)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Workspace maintenance failed (%s)", type(exc).__name__
+                )
+            await asyncio.sleep(30)
+
+    task = asyncio.create_task(loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(
+    lifespan=lifespan, title="Lead dashboard", docs_url=None, redoc_url=None, openapi_url=None
+)
 # Other sites must not be able to read the leads by pointing their own name at 127.0.0.1.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
 
@@ -169,7 +198,10 @@ def lead(lead_id: str, db: DB) -> dict[str, Any]:
     if data is None:
         raise HTTPException(404, "Lead not found")
     data["suppressed"] = queries.is_suppressed(
-        db, data["email"], data["phone_e164"], data["whatsapp_number"],
+        db,
+        data["email"],
+        data["phone_e164"],
+        data["whatsapp_number"],
         (data["email"] or "").rpartition("@")[2],
     )
     return data
@@ -281,8 +313,10 @@ def whatsapp_opened(lead_id: str, db: DB) -> dict[str, Any]:
 
 
 @app.get("/api/outreach")
-def outreach(db: DB) -> list[dict[str, Any]]:
-    return queries.list_outreach(db)
+def outreach(
+    db: DB, before: int = 0, limit: Annotated[int, Query(ge=1, le=100)] = 50
+) -> list[dict[str, Any]]:
+    return queries.list_outreach(db, limit, before)
 
 
 @app.get("/api/suppression")

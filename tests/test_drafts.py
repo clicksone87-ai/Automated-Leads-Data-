@@ -354,7 +354,13 @@ NOW = datetime(2026, 11, 25, 9, tzinfo=UTC)
 def sent(gmail: Gmail, days_ago: int) -> None:
     gmail.saved.clear()
     gmail.thread_messages = [
-        message("SENT", NOW - timedelta(days=days_ago), "me@example.com", "hello")
+        message(
+            "SENT",
+            NOW - timedelta(days=days_ago),
+            "me@example.com",
+            "hello",
+            To="hi@rosies.example",
+        )
     ]
 
 
@@ -747,3 +753,40 @@ def test_dispatch_requires_switch_and_success_controls_due_date(
             days=44
         )
     assert calls == ["refresh"]
+
+
+def test_us_export_separate_verified_disclosure(settings: Settings) -> None:
+    with db.session_scope() as session:
+        session.get_one(Lead, "a").country_iso2 = "US"
+    settings.outreach_postal_address = "123 Fixture Road, Example City"
+    gmail = Gmail()
+    draft_id = save(settings, gmail)
+    import email
+    from email import policy
+
+    raw = base64.urlsafe_b64decode(gmail.saved[draft_id]["raw"])
+    assert (
+        "Sender postal address: 123 Fixture Road"
+        in email.message_from_bytes(raw, policy=policy.default).get_content()
+    )
+
+
+def test_inventory_distinguishes_external_deletion_from_send(settings: Settings) -> None:
+    from leads.outreach.inventory import reconcile
+
+    gmail = Gmail()
+    save(settings, gmail)
+    assert reconcile(1, gmail)["pending"] == 1
+    gmail.saved.clear()
+    assert reconcile(1, gmail)["deleted"] == 1
+    assert rows()[0].stage == "deleted_draft"
+    save(settings, gmail)
+    assert len(rows()) == 1
+    sent(gmail, 1)
+    assert reconcile(1, gmail)["sent"] == 1
+    assert rows()[0].sent_at
+
+
+def test_unrelated_send_in_thread_does_not_confirm_contact() -> None:
+    unrelated = message("SENT", NOW, "me@example.com", "hello", To="someone@fixture.example")
+    assert gmail_sync.read_thread([unrelated], "hi@rosies.example").sent_at is None

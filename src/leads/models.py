@@ -122,6 +122,8 @@ class Lead(Base):
     sources: Mapped[list[str]] = mapped_column(server_default=text("'{}'::text[]"))
     first_seen: Mapped[datetime | None]
     last_seen: Mapped[datetime | None]
+    deleted_at: Mapped[datetime | None]
+    previous_status: Mapped[str | None]
     email_permission: Mapped[str | None]
     whatsapp_permission: Mapped[str | None]
     assessment_source: Mapped[str | None]
@@ -185,6 +187,8 @@ class Outreach(Base):
     recipient: Mapped[str | None]  # lower-cased address the message is for
     mailbox_id: Mapped[int | None] = mapped_column(ForeignKey("mailboxes.slot"))
     prepared_body: Mapped[str | None]
+    verified_at: Mapped[datetime | None]
+    gmail_message_id: Mapped[str | None]
     gmail_draft_id: Mapped[str | None]
     gmail_thread_id: Mapped[str | None]
     drafted_at: Mapped[datetime | None]

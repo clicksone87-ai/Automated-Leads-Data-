@@ -22,7 +22,7 @@ PAGE_SIZE = 50
 LIST_COLUMNS = (
     "lead_id", "name", "category", "category_group", "country_iso2", "city", "phone_e164",
     "email", "website", "domain", "website_status", "website_reason", "website_checked_at",
-    "created_date", "age_source", "age_unknown", "sources", "assessment_source",
+    "created_date", "age_source", "age_unknown", "sources", "assessment_source", "deleted_at",
 )  # fmt: skip
 SORTS: dict[str, tuple[Any, ...]] = {
     "id": (Lead.lead_id,),
@@ -69,7 +69,18 @@ def conditions(f: LeadFilter) -> list[ColumnElement[bool]]:
         pattern = _like(term)
         from sqlalchemy import String, literal_column
 
-        where.append(literal_column(SEARCH_DOCUMENT, String()).ilike(pattern, escape="\\"))
+        match = literal_column(SEARCH_DOCUMENT, String()).ilike(pattern, escape="\\")
+        if len(term) >= 5 and f.queue != "deleted":
+            # Resolve selective text matches through the trigram index before the ordered page.
+            matched = (
+                select(Lead.lead_id)
+                .where(text(ACTIVE_SQL), match)
+                .cte("search_matches")
+                .prefix_with("MATERIALIZED")
+            )
+            where.append(Lead.lead_id.in_(select(matched.c.lead_id)))
+        else:
+            where.append(match)
     if f.country:
         where.append(Lead.country_iso2 == f.country.upper())
     if f.category:
@@ -86,6 +97,12 @@ def conditions(f: LeadFilter) -> list[ColumnElement[bool]]:
     for expression, choice in ((EMAIL_SQL, f.email), (PHONE_SQL, f.phone)):
         if choice in ("yes", "no"):
             where.append(text(f"({expression}) IS {'TRUE' if choice == 'yes' else 'NOT TRUE'}"))  # type: ignore[arg-type]
+    from leads.web.workflow import phone_eligible, remaining
+
+    if f.queue != "deleted":
+        where.append(remaining())
+    if f.queue == "phone":
+        where.extend(phone_eligible())
     if f.queue == "eligible":
         where.extend(
             [
@@ -109,7 +126,10 @@ def conditions(f: LeadFilter) -> list[ColumnElement[bool]]:
     if f.queue == "new":
         where.append(~exists().where(Outreach.lead_id == Lead.lead_id))
     if f.queue == "deleted":
+        from datetime import UTC, datetime, timedelta
+
         where[0] = Lead.status == "archived"
+        where.append(Lead.deleted_at > datetime.now(UTC) - timedelta(hours=72))
     if f.service:
         from leads.outreach.campaign import service_expression
 
@@ -272,15 +292,23 @@ def _lead_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def lead_detail(session: Session, lead_id: str) -> dict[str, Any] | None:
-    lead = session.get(Lead, lead_id)
-    if lead is None:
-        return None
     columns = (
         *LIST_COLUMNS, "whatsapp_number", "whatsapp_evidence", "socials",
         "address", "region", "postcode", "first_seen", "last_seen", "phone_type", "status",
         "sanctions_hit", "lawful_basis_note", "email_permission", "whatsapp_permission",
     )  # fmt: skip
-    data = _lead_row({c: getattr(lead, c) for c in columns})
+    record = (
+        session.execute(
+            select(*(getattr(Lead, c) for c in columns)).where(
+                Lead.lead_id == lead_id, Lead.status != "purged"
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if not record:
+        return None
+    data = _lead_row(dict(record))
     data["source_records"] = [
         dict(r)
         for r in session.execute(
@@ -308,16 +336,17 @@ def is_suppressed(session: Session, *values: str | None) -> bool:
     )
 
 
-def list_outreach(session: Session, limit: int = 200) -> list[dict[str, Any]]:
+def list_outreach(session: Session, limit: int = 50, before: int = 0) -> list[dict[str, Any]]:
     stmt = (
         select(
-            Outreach.lead_id, Lead.name, Lead.email, Outreach.recipient, Outreach.channel,
-            Outreach.stage,
+            Outreach.id, Outreach.lead_id, Lead.name, Lead.email,
+            Outreach.recipient, Outreach.channel, Outreach.stage,
             Outreach.drafted_at, Outreach.sent_at, Outreach.replied_at, Outreach.bounced,
             Outreach.opted_out, Outreach.followup_due_at,
         )
         .join(Lead, Lead.lead_id == Outreach.lead_id)
-        .order_by(Outreach.drafted_at.desc().nulls_last())
+        .where(Outreach.id < before if before else Outreach.id > 0)
+        .order_by(Outreach.id.desc())
         .limit(limit)
     )  # fmt: skip
     return [dict(r) for r in session.execute(stmt).mappings()]
