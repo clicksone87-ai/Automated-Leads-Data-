@@ -1,0 +1,11 @@
+# Optional overlay applied by scripts/start-today.ps1 for one Karachi calendar day.
+x-dated: &dated
+  restart: "no"
+  entrypoint: ["python", "/opt/clicksone/dated-service.py"]
+  volumes:
+    - ./scripts/dated-service.py:/opt/clicksone/dated-service.py:ro
+  environment:
+    WORKER_STOP_AT: ${WORKER_STOP_AT:?Set the session end in UTC}
+services:
+  prefect-server: *dated
+  worker: *dated

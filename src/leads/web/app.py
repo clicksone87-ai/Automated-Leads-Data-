@@ -14,13 +14,13 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from leads.db import session_scope
 from leads.export import ATTRIBUTION_LINES, EXPORT_COLUMNS
-from leads.models import Lead, Suppression
+from leads.models import Lead, Outreach, Suppression
 from leads.outreach import ai, drafts, whatsapp
 from leads.outreach.ai import AiError
 from leads.outreach.phrases import LANGUAGES, lead_language
@@ -71,9 +71,13 @@ def _filter(
     age: Annotated[str, Query(max_length=10)] = "",
     email: Annotated[str, Query(max_length=3)] = "",
     phone: Annotated[str, Query(max_length=3)] = "",
+    queue: Annotated[str, Query(max_length=24)] = "",
+    service: Annotated[str, Query(max_length=64)] = "",
     website: Annotated[str, Query(max_length=20)] = "",
 ) -> LeadFilter:
-    return LeadFilter(q, country, category, city, source, year, age, email, phone, website)
+    return LeadFilter(
+        q, country, category, city, source, year, age, email, phone, queue, service, website
+    )
 
 
 Filter = Annotated[LeadFilter, Depends(_filter)]
@@ -86,25 +90,36 @@ def index() -> FileResponse:
 
 @app.get("/api/overview")
 def overview(db: DB) -> dict[str, Any]:
-    return {**queries.overview(db), "troubles": queries.troubles(db)}
+    return {**queries.overview(db), "troubles": []}
 
 
 @app.get("/api/options")
 def options(db: DB) -> dict[str, Any]:
     stats = queries.overview(db)
+    from leads.outreach.campaign import profile
+
     return {
+        "services": list(profile()["services"]),
         "categories": load_categories().groups,
-        "countries": [r["key"] for r in stats["countries"] if r["key"]],
-        "years": [r["key"] for r in reversed(stats["years"])],
-        "sources": [r["key"] for r in stats["sources"]],
+        "countries": [r["key"] for r in stats.get("countries", []) if r["key"]],
+        "years": [r["key"] for r in reversed(stats.get("years", []))],
+        "sources": [r["key"] for r in stats.get("sources", [])],
     }
 
 
 @app.get("/api/leads")
 def leads(
-    db: DB, f: Filter, sort: str = "newest", page: Annotated[int, Query(ge=1, le=100_000)] = 1
+    db: DB,
+    f: Filter,
+    cursor: Annotated[str, Query(max_length=4096)] = "",
+    reverse: bool = False,
+    sort: str = "id",
+    page: Annotated[int, Query(ge=1, le=100_000)] = 1,
 ) -> dict[str, Any]:
-    return queries.list_leads(db, f, sort, page)
+    try:
+        return queries.list_leads(db, f, sort, page, cursor, reverse)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid page cursor") from exc
 
 
 def csv_cell(value: Any) -> str:
@@ -153,7 +168,10 @@ def lead(lead_id: str, db: DB) -> dict[str, Any]:
     data = queries.lead_detail(db, lead_id)
     if data is None:
         raise HTTPException(404, "Lead not found")
-    data["suppressed"] = queries.is_suppressed(db, data["email"], data["phone_e164"])
+    data["suppressed"] = queries.is_suppressed(
+        db, data["email"], data["phone_e164"], data["whatsapp_number"],
+        (data["email"] or "").rpartition("@")[2],
+    )
     return data
 
 
@@ -175,6 +193,8 @@ def email_panel(lead_id: str, db: DB) -> dict[str, Any]:
     settings = get_settings()
     state = setup_state(settings)
     language = lead_language(lead_row.name, lead_row.country_iso2)
+    from leads.workspace import available_mailbox
+
     saved = drafts.saved_email(db, lead_row)
     return {
         "to": lead_row.email,
@@ -183,9 +203,18 @@ def email_panel(lead_id: str, db: DB) -> dict[str, Any]:
         "blockers": drafts.blockers(db, lead_row, settings),
         "warnings": drafts.warnings(settings),
         "ai": state["ai"],
-        "gmail": state["gmail"],
-        "drafted": any(
-            o["drafted_at"] for o in (queries.lead_detail(db, lead_id) or {})["outreach"]
+        "gmail": available_mailbox(db) is not None,
+        "drafted": bool(
+            db.scalar(
+                select(Outreach.id)
+                .where(
+                    Outreach.lead_id == lead_id,
+                    Outreach.channel == "email",
+                    Outreach.gmail_draft_id.is_not(None),
+                    Outreach.sent_at.is_(None),
+                )
+                .limit(1)
+            )
         ),
     }
 
@@ -223,8 +252,13 @@ def _lead_or_404(db: Session, lead_id: str) -> Lead:
 
 @app.get("/api/leads/{lead_id}/whatsapp")
 def whatsapp_panel(lead_id: str, db: DB) -> dict[str, Any]:
+    recorded = db.scalar(
+        select(Outreach).where(Outreach.lead_id == lead_id, Outreach.channel == "whatsapp")
+    )
     current = whatsapp.state(db, _lead_or_404(db, lead_id), get_settings())
     return {
+        "contacted": bool(recorded and recorded.sent_at),
+        "replied_whatsapp": bool(recorded and recorded.replied_at),
         "number": current.number,
         "text": current.text,
         "language": LANGUAGES[current.language].name if current.language in LANGUAGES else None,
@@ -288,35 +322,38 @@ def add_suppression(body: OptOut, db: DB) -> dict[str, str]:
 
 @app.get("/api/setup")
 def setup(db: DB) -> dict[str, Any]:
+    from leads import workspace
+
     settings = get_settings()
     stats = queries.overview(db)
     last = queries.last_runs(db)
+    prefs = workspace.controls(db)
     return {
         "state": setup_state(settings),
         "warnings": drafts.warnings(settings),
         "schedule": [
-            {"name": name, "cron": cron, "last": last.get(name)}
-            for name, cron in (
-                ("gmail-sync", settings.schedules.gmail_sync),
-                ("daily-drafts", settings.schedules.daily_drafts),
-                ("monthly-collect", settings.schedules.monthly_collect),
-                ("backup-check", settings.schedules.backup_check),
-            )
+            {"name": name, "enabled": name in prefs["enabled"], "last": last.get(name)}
+            for name in workspace.OPERATIONS
         ],
         "timezone": settings.timezone,
-        "auto_drafts": settings.outreach.auto_drafts,
+        "auto_drafts": "drafts" in prefs["enabled"] and not prefs["paused"],
         "countries": settings.collect.countries,
         "since": settings.since,
-        "drafts_per_day": settings.batch.drafts_per_day,
-        "followup_after_days": settings.outreach.followup_after_days,
+        "drafts_per_day": prefs["email_goal"],
+        "followup_after_days": None,
         "include_unknown_age": settings.include_unknown_age,
-        "checked": stats["totals"]["checked"],
-        "total": stats["totals"]["total"],
-        "last_checked": db.scalar(select(func.max(Lead.website_checked_at))),
+        "checked": stats.get("totals", {}).get("checked"),
+        "total": stats.get("totals", {}).get("total"),
+        "last_checked": stats.get("refreshed_at"),
         "sources": [
             {"name": name, "enabled": settings.source_enabled(name)} for name in settings.sources
         ],
     }
 
 
+from leads.web.mailbox_auth import router as mailbox_router  # noqa: E402
+from leads.web.workspace_api import router as workspace_router  # noqa: E402
+
+app.include_router(workspace_router)
+app.include_router(mailbox_router)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

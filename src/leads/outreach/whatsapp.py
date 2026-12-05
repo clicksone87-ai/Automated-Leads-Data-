@@ -9,14 +9,12 @@ to invite the number), so no checker or unofficial API is used.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
-from leads.models import Channel, Lead, LeadStatus, Outreach, Stage, Suppression
-from leads.outreach.phrases import display_name, lead_language
-from leads.outreach.templates import build_context, effective_language, render
+from leads.models import Channel, Lead, LeadStatus, Outreach, Suppression
 from leads.settings import Settings
 
 AFTER_REPLY = "whatsapp_after_reply"
@@ -79,8 +77,14 @@ def state(session: Session, lead: Lead, settings: Settings) -> WhatsAppState:
     keys = [
         k.lower() for k in (lead.email, lead.phone_e164, lead.whatsapp_number, result.number) if k
     ]
+    if lead.email and "@" in lead.email:
+        keys.append(lead.email.rpartition("@")[2].lower())
     if keys and session.scalar(select(exists().where(Suppression.email_or_phone.in_(keys)))):
         result.blockers.append("This contact has opted out.")
+    from leads.contact import usable_phone
+
+    if result.number and not usable_phone(result.number):
+        result.blockers.append("A valid WhatsApp number is required.")
     if result.number is None:
         result.blockers.append("There is no phone or WhatsApp number for this business.")
     elif result.opened_at is None and session.scalar(
@@ -91,29 +95,23 @@ def state(session: Session, lead: Lead, settings: Settings) -> WhatsAppState:
         )
     ):
         result.blockers.append("This number was already messaged for another lead.")
+    if not lead.whatsapp_permission:
+        result.blockers.append(
+            "Confirm the WhatsApp number and record channel-specific permission first."
+        )
+    if lead.email and not replied and not lead.whatsapp_permission:
+        result.warnings.append("Email is the default channel for business proposals.")
     if result.blockers:
         return result
-
-    language = lead_language(lead.name, lead.country_iso2)
-    template = AFTER_REPLY if replied else FIRST if lead.whatsapp_number else PHONE
-    result.language = effective_language(template, language)
-    context = build_context(
-        business_name=display_name(lead.name, result.language),
-        category=lead.category,
-        city=lead.city,
-        website_status=lead.website_status,
-        domain=lead.domain,
-        sender=settings.sender,
-        delivery_days=settings.outreach.delivery_days,
-        price=settings.outreach.price,
-        language=result.language,
-        link=settings.sender.mockup_link or NO_LINK,
+    row = session.scalar(
+        select(Outreach).where(Outreach.lead_id == lead.lead_id, Outreach.channel == "whatsapp")
     )
-    result.text = render(template, context, result.language).body.strip()
-    if NO_LINK in result.text:
-        result.warnings.append("Add the mock-up link to the message before sending.")
-    if settings.sender.sender_name in ("", "Your Name") or not settings.sender.company:
-        result.warnings.append("The sender name or company is not filled in yet.")
+    if row:
+        result.text = row.prepared_body or ""
+        if row.sent_at or row.stage == "unreachable":
+            result.blockers.append(
+                "This conversation has already been contacted or marked unreachable."
+            )
     return result
 
 
@@ -124,15 +122,4 @@ def record_opened(session: Session, lead: Lead, settings: Settings) -> datetime:
         raise WhatsAppError(current.blockers[0])
     if current.opened_at is not None:
         return current.opened_at
-    now = datetime.now(UTC)
-    session.add(
-        Outreach(
-            lead_id=lead.lead_id,
-            channel=Channel.WHATSAPP,
-            stage=Stage.REPLIED if current.replied else Stage.FIRST,
-            recipient=current.number,
-            drafted_at=now,
-        )
-    )
-    session.commit()
-    return now
+    raise WhatsAppError("Generate and review a message before opening WhatsApp.")

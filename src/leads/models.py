@@ -122,6 +122,9 @@ class Lead(Base):
     sources: Mapped[list[str]] = mapped_column(server_default=text("'{}'::text[]"))
     first_seen: Mapped[datetime | None]
     last_seen: Mapped[datetime | None]
+    email_permission: Mapped[str | None]
+    whatsapp_permission: Mapped[str | None]
+    assessment_source: Mapped[str | None]
     lawful_basis_note: Mapped[str | None]  # set when the lead is first written to
     sanctions_hit: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
@@ -180,6 +183,8 @@ class Outreach(Base):
     stage: Mapped[str]  # Stage
     is_followup: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     recipient: Mapped[str | None]  # lower-cased address the message is for
+    mailbox_id: Mapped[int | None] = mapped_column(ForeignKey("mailboxes.slot"))
+    prepared_body: Mapped[str | None]
     gmail_draft_id: Mapped[str | None]
     gmail_thread_id: Mapped[str | None]
     drafted_at: Mapped[datetime | None]
@@ -235,3 +240,29 @@ class Suppression(Base):
     email_or_phone: Mapped[str] = mapped_column(primary_key=True)  # lower-cased email or E.164
     reason: Mapped[str]  # opt_out | hard_bounce | manual
     added_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class WorkspaceState(Base):
+    __tablename__ = "workspace_state"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    value: Mapped[dict[str, Any]]
+
+
+class Mailbox(Base):
+    __tablename__ = "mailboxes"
+    slot: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    email: Mapped[str | None] = mapped_column(unique=True)
+    label: Mapped[str | None]
+    provider: Mapped[str] = mapped_column(server_default=text("'gmail'"))
+    enabled: Mapped[bool] = mapped_column(server_default=text("false"))
+    draft_limit: Mapped[int] = mapped_column(server_default=text("0"))
+    inventory_limit: Mapped[int] = mapped_column(server_default=text("0"))
+    operating_limit: Mapped[int] = mapped_column(server_default=text("0"))
+    last_sync: Mapped[datetime | None]
+    error: Mapped[str | None]
+
+
+class ImportExclusion(Base):
+    __tablename__ = "import_exclusions"
+    source: Mapped[str] = mapped_column(primary_key=True)
+    record_key: Mapped[str] = mapped_column(primary_key=True)

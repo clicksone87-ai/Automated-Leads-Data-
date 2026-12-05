@@ -1,5 +1,5 @@
 # Local stack. Ports bind to 127.0.0.1 only.
-#   docker compose up -d --build                    # db, prefect-server, worker, backup
+#   docker compose up -d --build                    # database and dashboard
 #   docker compose --profile dashboard up -d        # + Metabase on http://localhost:3000
 #   docker compose run --rm auth                    # one-time Google OAuth sign-in
 
@@ -27,8 +27,9 @@ services:
       retries: 20
 
   prefect-server:
+    profiles: ["automation"]
     build: .
-    image: lead-automation-worker:latest
+    image: ${LEADS_IMAGE:-lead-automation-worker:latest}
     restart: unless-stopped
     command: ["prefect", "server", "start", "--host", "0.0.0.0"]
     environment:
@@ -47,14 +48,16 @@ services:
       start_period: 20s
 
   worker:
+    profiles: ["automation"]
     build: .
-    image: lead-automation-worker:latest
+    image: ${LEADS_IMAGE:-lead-automation-worker:latest}
     restart: unless-stopped
     command: ["python", "-m", "leads.deploy"]
     env_file:
       - path: .env
         required: false
     environment:
+      WORKER_STOP_AT: ${WORKER_STOP_AT:-}
       PREFECT_API_URL: http://prefect-server:4200/api
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-leads}:${POSTGRES_PASSWORD:-leads}@db:5432/${POSTGRES_DB:-leads}
       TZ: ${TZ:-UTC}
@@ -71,8 +74,9 @@ services:
 
   # Checks lead websites all day long, the most useful leads first.
   checker:
+    profiles: ["manual-checker"]
     build: .
-    image: lead-automation-worker:latest
+    image: ${LEADS_IMAGE:-lead-automation-worker:latest}
     restart: unless-stopped
     command: ["leads", "check-websites", "--watch"]
     environment:
@@ -89,7 +93,7 @@ services:
   # Lead dashboard on http://localhost:3300. Needs only the database.
   app:
     build: .
-    image: lead-automation-worker:latest
+    image: ${LEADS_IMAGE:-lead-automation-worker:latest}
     restart: unless-stopped
     command: ["leads", "dashboard", "--host", "0.0.0.0"]
     # Sender details and other overrides; the values under environment still win.
@@ -116,7 +120,7 @@ services:
   # One-off Google OAuth sign-in: `docker compose run --rm auth`
   # Same image as the worker, but secrets/ is writable so token.json can be saved.
   auth:
-    image: lead-automation-worker:latest
+    image: ${LEADS_IMAGE:-lead-automation-worker:latest}
     profiles: ["tools"]
     command: ["python", "-m", "leads.google_auth"]
     environment:
@@ -126,6 +130,7 @@ services:
       - ./config:/app/config:ro
 
   backup:
+    profiles: ["backup"]
     image: postgis/postgis:16-3.4  # same image as db: pg_dump of the same version
     platform: linux/amd64
     restart: unless-stopped

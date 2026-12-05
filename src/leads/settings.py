@@ -133,7 +133,7 @@ class WaybackSettings(BaseModel):
 class CollectSettings(BaseModel):
     # ISO-2 codes the monthly run collects; empty = every country in countries.yaml.
     countries: list[str] = []
-    on_start: bool = True
+    on_start: bool = False
 
     def codes(self, included: frozenset[str]) -> frozenset[str]:
         return frozenset(c.upper() for c in self.countries) & included or (

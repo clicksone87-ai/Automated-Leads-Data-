@@ -7,7 +7,7 @@ from typing import Any
 
 from prefect import flow, get_run_logger, task
 
-from leads.alerts import on_flow_failure, report_failure
+from leads.alerts import on_flow_failure
 from leads.db import finish_run, save_counts, start_run
 from leads.pipeline.refresh import coverage_counts
 from leads.settings import get_settings, load_countries
@@ -91,11 +91,11 @@ def monthly_collect(sources: list[str] | None = None) -> dict[str, Any]:
         save_counts(run_id, counts)
         counts["process"] = process(str(run_id))
         counts["sanctions"] = screen_sanctions()
-        counts["refresh"] = refresh(str(run_id))
+
     except Exception:
         finish_run(run_id, "failed", counts)
         raise
-    finish_run(run_id, "success", counts)
+    finish_run(run_id, "partial" if failed else "success", counts)
     if failed:
-        report_failure("monthly-collect", "sources skipped this month: " + ", ".join(failed))
+        raise RuntimeError("Some collection sources failed: " + ", ".join(failed))
     return counts

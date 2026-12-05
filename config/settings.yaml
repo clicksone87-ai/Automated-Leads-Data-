@@ -98,7 +98,7 @@ collect:
   # When the worker starts and no full collect has finished in the last 35 days (for
   # example a new server with an empty database), collect at once instead of waiting
   # for the 1st of the month. Set COLLECT__ON_START=false in .env on a laptop.
-  on_start: true
+  on_start: false
 
 refresh:
   closed_after_missed_runs: 2

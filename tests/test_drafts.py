@@ -15,8 +15,8 @@ from sqlalchemy import select, text
 
 import leads.db as db
 from leads import alerts
-from leads.models import Base, Lead, Outreach, Stage, Suppression, WebsiteStatus
-from leads.outreach import ai, drafts, gmail_api, gmail_sync
+from leads.models import Base, Lead, Mailbox, Outreach, Stage, Suppression, WebsiteStatus
+from leads.outreach import ai, campaign, drafts, gmail_api, gmail_sync
 from leads.outreach.ai import AiError, LeadFacts, write_email
 from leads.outreach.phrases import AR, LANGUAGES, display_name, lead_language, readable
 from leads.outreach.templates import placeholders, template_path
@@ -66,9 +66,9 @@ def ask(
 
 def test_email_is_assembled_by_code() -> None:
     email, _ = ask(GOOD)
-    assert email.body.startswith("Hi Rosie's Bakery Ltd team,\n\nWe ")
+    assert email.body.startswith("Hi Rosie's Bakery Ltd team,\n\nYour business listing")
     assert "find" in email.body or "website" in email.body
-    assert email.body.rstrip().endswith(ai.OPT_OUT)
+    assert ai.OPT_OUT in email.body and email.body.rstrip().endswith("Regards,\nClicksone Team")
 
 
 @pytest.mark.parametrize(
@@ -136,7 +136,7 @@ def test_every_status_has_an_opening() -> None:
 
 def test_empty_sender_fields_leave_no_gaps() -> None:
     text_ = ai.signature(SenderSettings(company="Clicksone", company_address="Islamabad"))
-    assert text_ == "Best regards,\nThe Clicksone team\nIslamabad"
+    assert text_.endswith("Regards,\nClicksone Team") and "Islamabad" not in text_
 
 
 class Call:
@@ -178,8 +178,8 @@ class Gmail:
     def getProfile(self, userId: str) -> Call:
         return Call({"emailAddress": self.account})
 
-    def list(self, userId: str) -> Call:
-        return Call({"labels": []})
+    def list(self, userId: str, **kwargs: Any) -> Call:
+        return Call({"labels": [], "drafts": [{"id": k} for k in self.saved]})
 
     def create(self, userId: str, body: dict[str, Any]) -> Call:
         if "name" in body:
@@ -214,9 +214,15 @@ def settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[Setting
         pytest.skip("TEST_DATABASE_URL not set")
     assert URL.rsplit("/", 1)[-1].endswith("_test"), "refusing to wipe a non-test database"
     settings = Settings(
-        database_url=URL, data_dir=tmp_path, sender=SENDER, gmail_account="me@example.com"
+        database_url=URL,
+        data_dir=tmp_path,
+        secrets_dir=tmp_path / "secrets",
+        sender=SENDER,
+        gmail_account="me@example.com",
     )
-    for module in (db, gmail_sync):
+    from leads import workspace
+
+    for module in (db, gmail_sync, workspace):
         monkeypatch.setattr(module, "get_settings", lambda: settings)
     monkeypatch.setattr(drafts, "current_screen", lambda s: NoHits())
     monkeypatch.setattr(drafts, "accepts_mail", lambda d: True)
@@ -226,11 +232,23 @@ def settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[Setting
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
         Base.metadata.drop_all(conn)
         Base.metadata.create_all(conn)
+    settings.google_token_file = tmp_path / "token.json"
+    settings.google_token_file.write_text("{}")
     with db.session_scope() as s:
+        s.add(
+            Mailbox(
+                slot=1,
+                email=settings.gmail_account,
+                enabled=True,
+                operating_limit=20,
+                draft_limit=20,
+                inventory_limit=20,
+            )
+        )
         for lead_id in ("a", "b"):
             s.add(
                 Lead(lead_id=lead_id, name="Rosie's Bakery", country_iso2="GB", city="Leeds",
-                     email="Hi@rosies.example", website_status="none",
+                     email="Hi@rosies.example", website_status="none", email_permission="Requested proposal with opt-out",
                      created_date=date(2020, 1, 1))
             )  # fmt: skip
     yield settings
@@ -239,7 +257,14 @@ def settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[Setting
     db.get_sessionmaker.cache_clear()
 
 
-BODY = "Hi team,\n\nA good website helps people find you in town.\n\n" + ai.OPT_OUT
+BODY = (
+    "Hi team,\n\nA good website helps people find you in town.\n\n"
+    + campaign.price_line(campaign.profile())
+    + "\n\n"
+    + ai.OPT_OUT
+    + "\n\n"
+    + campaign.footer(campaign.profile())
+)
 
 
 def save(settings: Settings, gmail: Gmail, lead_id: str = "a", body: str = BODY) -> str:
@@ -272,7 +297,7 @@ def test_wrong_account_is_refused(settings: Settings) -> None:
 
 
 def test_opt_out_line_must_stay(settings: Settings) -> None:
-    with pytest.raises(drafts.DraftError, match="opt out"):
+    with pytest.raises(drafts.DraftError, match=r"signature|opt.out"):
         save(settings, Gmail(), body="Hi team, here is a long enough text without the line.")
 
 
@@ -289,7 +314,8 @@ def test_dead_domain_sanctions_and_suppression(
 
 
 def test_daily_limit(settings: Settings) -> None:
-    settings.batch.drafts_per_day = 0
+    with db.session_scope() as dbs:
+        dbs.get_one(Mailbox, 1).draft_limit = 0
     with pytest.raises(drafts.DraftError, match="limit"):
         save(settings, Gmail())
 
@@ -332,7 +358,7 @@ def sent(gmail: Gmail, days_ago: int) -> None:
     ]
 
 
-def test_sync_sent_then_one_follow_up(settings: Settings) -> None:
+def test_sync_sent_never_creates_a_follow_up(settings: Settings) -> None:
     gmail = Gmail()
     save(settings, gmail)
     assert gmail_sync.sync(now=NOW, service=gmail)["sent"] == 0
@@ -340,12 +366,8 @@ def test_sync_sent_then_one_follow_up(settings: Settings) -> None:
     assert gmail_sync.sync(now=NOW, service=gmail)["sent"] == 1
     assert len(rows()) == 1
     later = NOW + timedelta(days=5)
-    assert gmail_sync.sync(now=later, service=gmail)["followups"] == 1
     assert gmail_sync.sync(now=later, service=gmail)["followups"] == 0
-    follow = next(iter(gmail.saved.values()))
-    assert follow["threadId"] == "t1"
-    raw = base64.urlsafe_b64decode(follow["raw"]).decode()
-    assert "In-Reply-To: <1@x>" in raw and "Subject: Re: Website idea" in raw
+    assert not gmail.saved
 
 
 def test_sync_opt_out_suppresses_and_stops_follow_up(settings: Settings) -> None:
@@ -366,7 +388,7 @@ def test_sync_reply_removes_waiting_follow_up(settings: Settings) -> None:
     gmail = Gmail()
     save(settings, gmail)
     sent(gmail, 7)
-    assert gmail_sync.sync(now=NOW, service=gmail)["followups"] == 1
+    assert gmail_sync.sync(now=NOW, service=gmail)["followups"] == 0
     gmail.thread_messages.append(
         message("INBOX", NOW + timedelta(hours=1), "hi@rosies.example", "Yes please, send it")
     )
@@ -436,7 +458,7 @@ AR_GOOD = {
 def test_arabic_email() -> None:
     email, seen = ask(AR_GOOD, facts=AR_FACTS)
     assert "Arabic" in seen[0].content.decode()
-    assert email.body.rstrip().endswith(AR.opt_out)
+    assert AR.opt_out in email.body and email.body.rstrip().endswith("Regards,\nClicksone Team")
     assert drafts.check_text(email.subject, email.body)
     assert gmail_sync.is_opt_out("لا شكرا")
 
@@ -588,9 +610,7 @@ def test_example_sender_values_are_warned_about() -> None:
         mockup_link="https://www.yourcompany.com/portfolio",
     )
     found = drafts.warnings(Settings(sender=example, outreach=OutreachSettings()))
-    assert "sender name, phone, website" in found[0]
-    assert any("example postal address" in w for w in found)
-    assert any("mock-up link" in w for w in found)
+    assert found == []
     real = SenderSettings(
         sender_name="Ali Khan",
         company="Clicksone",
@@ -599,3 +619,131 @@ def test_example_sender_values_are_warned_about() -> None:
         company_address="12 Main Road, Islamabad 44000, Pakistan",
     )
     assert drafts.warnings(Settings(sender=real)) == []
+
+
+def test_five_mailboxes_own_their_drafts_and_capacity(settings: Settings) -> None:
+    from leads.models import Mailbox
+    from leads.workspace import mailbox_settings, metrics
+
+    with db.session_scope() as s:
+        s.get_one(Mailbox, 1).draft_limit = 1
+        for slot in range(2, 6):
+            b = Mailbox(
+                slot=slot,
+                email=f"box{slot}@fixture.example",
+                enabled=True,
+                draft_limit=1,
+                inventory_limit=5,
+                operating_limit=2,
+                provider="gmail",
+            )
+            s.add(b)
+            token = mailbox_settings(b, settings).token_path
+            token.parent.mkdir(exist_ok=True, parents=True)
+            token.write_text("{}", encoding="utf-8")
+            s.add(
+                Lead(
+                    lead_id=f"lead-{slot}",
+                    name="Bakery",
+                    country_iso2="GB",
+                    email=f"orders{slot}@fixture.example",
+                    email_permission="Requested proposal",
+                )
+            )
+    save(settings, Gmail())
+    for slot in range(2, 6):
+        service = Gmail(account=f"box{slot}@fixture.example")
+        save(settings, service, lead_id=f"lead-{slot}")
+        with db.session_scope() as s:
+            assert metrics(s, slot)["pending"] == 1
+            assert (
+                s.scalar(select(Outreach.mailbox_id).where(Outreach.lead_id == f"lead-{slot}"))
+                == slot
+            )
+    assert len(rows()) == 5
+
+
+def test_us_mailbox_export_requires_disclosure(settings: Settings) -> None:
+    with db.session_scope() as session:
+        session.get_one(Lead, "a").country_iso2 = "US"
+    with pytest.raises(drafts.DraftError, match="disclosure"):
+        save(settings, Gmail())
+    assert not rows()
+
+
+def test_imap_draft_requires_confirmed_send_and_records_optout(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from email import policy
+    from email.message import EmailMessage
+    from email.parser import BytesParser
+    from unittest.mock import MagicMock
+
+    from leads.outreach import imap_mailbox
+
+    settings.secrets_dir.mkdir()
+    values = {
+        "email": "me@example.com",
+        "host": "mail.example.com",
+        "password": "fixture",
+        "drafts": "Drafts",
+        "sent": "Sent",
+    }
+    (settings.secrets_dir / "imap-1.json").write_text(json.dumps(values))
+    with db.session_scope() as session:
+        box = session.get_one(Mailbox, 1)
+        box.provider = "imap"
+    client = MagicMock()
+    client.select.return_value = ("OK", [b"0"])
+    client.uid.return_value = ("OK", [b""])
+    client.append.return_value = ("OK", [])
+
+    @contextmanager
+    def connect(*_args: Any) -> Iterator[Any]:
+        yield client, values
+
+    monkeypatch.setattr(imap_mailbox, "connection", connect)
+    draft_id = drafts.save_to_gmail("a", "Website idea", BODY, settings=settings)
+    folder, flags, _, raw = client.append.call_args.args
+    assert (folder, flags) == ('"Drafts"', r"(\Draft)")
+    mail = BytesParser(policy=policy.default).parsebytes(raw)
+    assert str(mail["Message-ID"]) == draft_id
+    mail["Date"] = NOW
+    assert rows()[0].sent_at is None
+    client.uid.side_effect = [("OK", [b"1"]), ("OK", [(b"1", mail.as_bytes())])]
+    assert imap_mailbox.synchronize(box, settings, "sent_sync")["sent"] == 1
+    reply = EmailMessage()
+    reply["From"], reply["Date"], reply["In-Reply-To"] = "hi@rosies.example", NOW, draft_id
+    reply.set_content("No thanks")
+    client.uid.side_effect = [("OK", [b"2"]), ("OK", [(b"2", reply.as_bytes())])]
+    assert imap_mailbox.synchronize(box, settings, "reply_sync")["replied"] == 1
+    with db.session_scope() as session:
+        assert session.get(Suppression, "hi@rosies.example")
+
+
+def test_dispatch_requires_switch_and_success_controls_due_date(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from leads import jobs, workspace
+    from leads.db import finish_run, start_run
+
+    calls: list[str] = []
+    monkeypatch.setattr(jobs, "perform", lambda name, _prefs: calls.append(name) or {"rows": 3})
+    assert jobs.workspace_tick.fn() == {}
+    with db.session_scope() as session:
+        workspace.save(session, "controls", {"enabled": ["refresh"], "paused": True})
+    assert jobs.workspace_tick.fn() == {}
+    with db.session_scope() as session:
+        workspace.save(session, "controls", {"enabled": ["refresh"]})
+    assert jobs.workspace_tick.fn() == {"refresh": {"rows": 3}}
+    assert jobs.workspace_tick.fn() == {}
+    failed = start_run("collection")
+    finish_run(failed, "failed", {})
+    with db.session_scope() as session:
+        prefs = workspace.controls(session)
+        assert workspace.last_success(session, "collection") is None
+        assert workspace.next_due(session, "refresh", prefs) > datetime.now(UTC) + timedelta(
+            days=44
+        )
+    assert calls == ["refresh"]

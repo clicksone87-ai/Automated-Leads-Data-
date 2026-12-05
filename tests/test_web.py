@@ -64,15 +64,17 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
         s.add_all(
             [
                 Lead(lead_id="a", name="100% Cafe", country_iso2="GB", city="Leeds",
-                     email="cafe@example.com", created_date=date(2020, 5, 1),
+                     email="cafe@fixture.example", created_date=date(2020, 5, 1),
                      category_group="food_drink", sources=["overture"]),
-                Lead(lead_id="b", name="Bob Shop", country_iso2="IE", website="https://bob.ie",
+                Lead(lead_id="b", name="Bob Shop", phone_e164="+35312345678", country_iso2="IE", website="https://bob.ie",
                      domain="bob.ie", created_date=date(2026, 1, 1), age_unknown=True,
                      sources=["foursquare"]),
                 Lead(lead_id="c", name="Closed", country_iso2="GB", status="closed"),
                 Lead(lead_id="d", name="Sanctioned", country_iso2="GB", sanctions_hit=True),
             ]
         )  # fmt: skip
+    with db.session_scope() as s:
+        queries.refresh_overview(s)
     yield TestClient(app)
     db.get_engine().dispose()
     db.get_engine.cache_clear()
@@ -112,7 +114,7 @@ def test_known_dates_sort_before_first_seen_ones(client: TestClient) -> None:
 
 
 def test_email_needs_a_checked_website(client: TestClient) -> None:
-    assert any("not been checked" in b for b in client.get("/api/leads/a/email").json()["blockers"])
+    assert any("permission" in b for b in client.get("/api/leads/a/email").json()["blockers"])
     response = client.post("/api/leads/a/email", headers={"X-Requested-With": "leads"})
     assert response.status_code == 409
     assert client.get("/api/leads/zzz/email").status_code == 404
@@ -129,7 +131,7 @@ def test_opt_out_is_stored_once(client: TestClient) -> None:
     for _ in range(2):
         response = client.post(
             "/api/suppression",
-            json={"contact": "Cafe@example.com"},
+            json={"contact": "Cafe@fixture.example"},
             headers={"X-Requested-With": "leads"},
         )
         assert response.status_code == 201
@@ -169,40 +171,37 @@ def _whatsapp_leads() -> None:
 def test_whatsapp_for_any_phone_number(client: TestClient) -> None:
     _whatsapp_leads()
     no_phone = client.get("/api/leads/a/whatsapp").json()
-    assert no_phone["blockers"] == ["There is no phone or WhatsApp number for this business."]
+    assert "There is no phone or WhatsApp number for this business." in no_phone["blockers"]
 
     replied = client.get("/api/leads/w1/whatsapp").json()
-    assert replied["blockers"] == []
-    assert replied["number"] == "+447700900123"
-    assert "Thanks for getting back to me about Replied Cafe" in replied["text"]
-
-    public = client.get("/api/leads/w2/whatsapp").json()
-    assert public["blockers"] == []
-    assert "welcome messages on WhatsApp" in public["text"]
-
-    replied_landline = client.get("/api/leads/w3/whatsapp").json()
-    assert replied_landline["blockers"] == []
-    assert replied_landline["number"] == "+442079460018"
-
-    with db.session_scope() as s:
-        s.add(Lead(lead_id="w4", name="Phone Only", country_iso2="GB",
-                   phone_e164="+447700900789", phone_type="mobile"))  # fmt: skip
-    cold = client.get("/api/leads/w4/whatsapp").json()
-    assert cold["blockers"] == []
-    assert cold["number"] == "+447700900789"
-    assert "I came across Phone Only" in cold["text"]
-    assert "welcome messages" not in cold["text"]
+    assert any("permission" in reason for reason in replied["blockers"])
+    assert not replied["text"]
+    for lead_id in ("w2", "w3"):
+        panel = client.get(f"/api/leads/{lead_id}/whatsapp").json()
+        assert panel["blockers"] and not panel["text"]
 
 
-def test_whatsapp_opened_is_recorded_once(client: TestClient) -> None:
+def test_whatsapp_open_requires_a_prepared_message(client: TestClient) -> None:
     _whatsapp_leads()
     headers = {"X-Requested-With": "leads"}
-    first = client.post("/api/leads/w2/whatsapp", headers=headers)
-    assert first.status_code == 201
-    again = client.post("/api/leads/w2/whatsapp", headers=headers)
-    assert again.json()["opened_at"] == first.json()["opened_at"]
-    assert client.get("/api/leads/w2/whatsapp").json()["opened_at"] is not None
-    assert client.post("/api/leads/a/whatsapp", headers=headers).status_code == 409
+    with db.session_scope() as s:
+        s.get_one(
+            Lead, "w2"
+        ).whatsapp_permission = "Confirmed WhatsApp permission for an agreed proposal."
+    assert client.post("/api/leads/w2/whatsapp", headers=headers).status_code == 409
+    from leads.outreach.campaign import footer, price_line, profile
+
+    p = profile()
+    body = "Hi team,\n\n" + price_line(p) + "\n\n" + footer(p)
+    for action in ("save", "open", "contacted", "replied"):
+        result = client.post(
+            "/api/leads/w2/phone", headers=headers, json={"action": action, "body": body}
+        )
+        assert result.status_code == 200, result.text
+        if action == "open":
+            assert result.json()["url"].startswith("https://wa.me/")
+            assert not client.get("/api/activity/contacted").json()
+    assert len(client.get("/api/activity/contacted").json()) == 1
 
 
 def test_whatsapp_respects_opt_out(client: TestClient) -> None:
@@ -210,3 +209,104 @@ def test_whatsapp_respects_opt_out(client: TestClient) -> None:
     with db.session_scope() as s:
         s.add(Suppression(email_or_phone="+447700900456", reason="manual"))
     assert "This contact has opted out." in client.get("/api/leads/w2/whatsapp").json()["blockers"]
+
+
+def test_bidirectional_cursor_keeps_ties_and_nulls(client: TestClient) -> None:
+    with db.session_scope() as s:
+        s.add_all(
+            Lead(
+                lead_id=f"page-{n:03}",
+                name="Shared name",
+                country_iso2="GB",
+                email=f"page{n}@fixture.example",
+                city="Leeds" if n % 2 else None,
+                created_date=date(2020, 1, 1) if n % 3 else None,
+                age_unknown=bool(n % 3),
+            )
+            for n in range(107)
+        )
+    for sort in ("id", "name", "city", "oldest", "newest"):
+        first = client.get("/api/leads", params={"sort": sort}).json()
+        second = client.get(
+            "/api/leads", params={"sort": sort, "page": 2, "cursor": first["next"]}
+        ).json()
+        back = client.get(
+            "/api/leads",
+            params={"sort": sort, "page": 1, "cursor": second["previous"], "reverse": True},
+        ).json()
+        assert first["leads"] == back["leads"]
+        assert {r["lead_id"] for r in first["leads"]}.isdisjoint(
+            r["lead_id"] for r in second["leads"]
+        )
+    assert client.get("/api/leads?cursor=garbage").status_code == 422
+
+
+def test_uncontactable_archive_and_confirmed_cleanup(client: TestClient) -> None:
+    from leads.models import ImportExclusion, LeadSource
+
+    headers = {"X-Requested-With": "leads"}
+    with db.session_scope() as s:
+        s.add(Lead(lead_id="empty", name="Empty", email="test@example.com"))
+        s.flush()
+        s.add(LeadSource(lead_id="empty", source="fixture", source_record_id="original"))
+    assert "empty" not in {r["lead_id"] for r in client.get("/api/leads").json()["leads"]}
+    preview = client.get("/api/cleanup").json()
+    assert preview["count"] > 0
+    assert (
+        client.post(
+            "/api/cleanup", headers=headers, json={**preview, "count": 999, "confirmed": True}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/cleanup", headers=headers, json={**preview, "confirmed": True}
+        ).status_code
+        == 200
+    )
+    with db.session_scope() as s:
+        assert s.get(ImportExclusion, ("fixture", "original"))
+        assert s.get(Lead, "a") and s.get(Lead, "empty") is None
+    assert client.post("/api/leads/a/archive", headers=headers).status_code == 200
+    assert {r["lead_id"] for r in client.get("/api/leads?queue=deleted").json()["leads"]} == {"a"}
+
+
+def test_country_rotation_and_due_dates(client: TestClient) -> None:
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from leads.models import Run
+    from leads.workspace import controls, next_due, next_lead
+
+    with db.session_scope() as s:
+        for country in ("FR", "IE", "GB"):
+            s.add(
+                Lead(
+                    lead_id="eligible-" + country,
+                    name=country,
+                    country_iso2=country,
+                    email=f"shop@{country.lower()}.example",
+                    email_permission="Approved for local campaign",
+                    website_status="working",
+                )
+            )
+        now = datetime.now(UTC)
+        s.add(Run(run_id=uuid.uuid4(), flow="collection", finished_at=now, status="success"))
+        s.add(
+            Run(
+                run_id=uuid.uuid4(),
+                flow="collection",
+                finished_at=now + timedelta(days=1),
+                status="failed",
+            )
+        )
+        s.flush()
+        prefs = controls(s)
+        assert next_due(s, "collection", prefs) == now + timedelta(days=45)
+        assert [next_lead(s, "ai", prefs) for _ in range(3)] == [
+            "eligible-FR",
+            "eligible-GB",
+            "eligible-IE",
+        ]
+    with db.session_scope() as s:
+        assert next_lead(s, "ai", {**prefs, "disabled_countries": ["FR"]}) == "eligible-GB"

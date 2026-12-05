@@ -1,6 +1,4 @@
-"""Gmail sync (every 30 min): detect sent / replied / bounced / opted out, re-apply labels
-to the sent thread, and create ONE follow-up draft 6 days after a sent email with no reply.
-"""
+"""Synchronize confirmed mailbox events for the owning account."""
 
 from __future__ import annotations
 
@@ -8,23 +6,20 @@ import base64
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parseaddr
 from typing import Any
 
 import structlog
 from selectolax.lexbor import LexborHTMLParser
-from sqlalchemy import exists, select, update
+from sqlalchemy import select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from leads.db import session_scope
-from leads.models import Lead, LeadStatus, Outreach, Stage, Suppression
-from leads.outreach import ai
+from leads.models import Lead, Outreach, Stage, Suppression
 from leads.outreach.drafts import check_account
 from leads.outreach.gmail_api import execute
-from leads.outreach.gmail_drafts import build_mime, encode_message
 from leads.outreach.labels import ensure_labels, labels_for_lead, other_stage_labels
-from leads.outreach.phrases import LANGUAGES, display_name, lead_language
-from leads.outreach.templates import build_context, render
 from leads.settings import Settings, get_settings, load_categories
 
 log = structlog.get_logger(__name__)
@@ -151,7 +146,7 @@ def body_text(message: dict[str, Any]) -> str:
     return str(message.get("snippet", ""))
 
 
-def read_thread(messages: list[dict[str, Any]]) -> ThreadState:
+def read_thread(messages: list[dict[str, Any]], recipient: str | None = None) -> ThreadState:
     """Sent / replied / bounced / opted out, from the messages of one thread."""
     state = ThreadState()
     for message in sorted(messages, key=lambda m: int(m.get("internalDate", 0))):
@@ -174,6 +169,8 @@ def read_thread(messages: list[dict[str, Any]]) -> ThreadState:
             continue
         # An out-of-office note is neither an answer nor an opt-out.
         if header(message, "Auto-Submitted").lower() not in ("", "no"):
+            continue
+        if recipient and parseaddr(sender)[1].casefold() != recipient.casefold():
             continue
         state.replied_at = state.replied_at or at
         state.opted_out = state.opted_out or is_opt_out(text)
@@ -235,75 +232,13 @@ def _relabel(service: Any, settings: Settings, thread_id: str, lead: Lead, stage
     )
 
 
-def _follow_up(
-    service: Any,
-    settings: Settings,
-    session: Session,
-    row: Outreach,
-    lead: Lead,
-    state: ThreadState,
-) -> bool:
-    """One follow-up draft in the same thread. The row goes first: never two."""
-    recipient = row.recipient or lead.email
-    if not recipient or not row.gmail_thread_id:
-        return False
-    row_id = session.scalar(
-        insert(Outreach)
-        .values(
-            lead_id=lead.lead_id,
-            channel="email",
-            stage=Stage.FOLLOWUP.value,
-            is_followup=True,
-            recipient=recipient,
-            gmail_thread_id=row.gmail_thread_id,
-            drafted_at=datetime.now(UTC),
-        )
-        .on_conflict_do_nothing()
-        .returning(Outreach.id)
-    )
-    if row_id is None:
-        return False
-    session.commit()
-    language = lead_language(lead.name, lead.country_iso2)
-    context = build_context(
-        business_name=display_name(lead.name, language),
-        category=lead.category_group,
-        city=lead.city,
-        website_status=lead.website_status,
-        domain=lead.domain,
-        sender=settings.sender,
-        delivery_days=settings.outreach.delivery_days,
-        price=settings.outreach.price,
-    )
-    text = render("email_followup", context, language).body.strip()
-    subject = state.subject if state.subject.lower().startswith("re:") else f"Re: {state.subject}"
-    message = build_mime(
-        recipient,
-        subject,
-        f"{text}\n\n{ai.signature(settings.sender, language)}\n\n{LANGUAGES[language].opt_out}\n",
-    )
-    if state.sent_message_id:
-        message["In-Reply-To"] = state.sent_message_id
-        message["References"] = state.sent_message_id
-    body = {"message": {**encode_message(message), "threadId": row.gmail_thread_id}}
-    draft = execute(
-        service.users().drafts().create(userId=settings.gmail_user_id, body=body),
-        idempotent=False,
-    )
-    session.execute(
-        update(Outreach).where(Outreach.id == row_id).values(gmail_draft_id=draft["id"])
-    )
-    session.commit()
-    _relabel(service, settings, row.gmail_thread_id, lead, Stage.FOLLOWUP)
-    return True
-
-
 def _delete_pending_followup(
-    service: Any, settings: Settings, session: Session, lead_id: str
+    service: Any, settings: Settings, session: Session, lead_id: str, slot: int | None
 ) -> None:
     pending = session.scalars(
         select(Outreach).where(
             Outreach.lead_id == lead_id,
+            Outreach.mailbox_id == slot,
             Outreach.is_followup.is_(True),
             Outreach.sent_at.is_(None),
             Outreach.gmail_draft_id.is_not(None),
@@ -324,7 +259,7 @@ def _delete_pending_followup(
 
 def _sync_row(
     service: Any, settings: Settings, session: Session, row: Outreach, now: datetime,
-    counts: dict[str, int],
+    counts: dict[str, int], mode: str,
 ) -> None:  # fmt: skip
     user = settings.gmail_user_id
     lead = session.get(Lead, row.lead_id)
@@ -333,32 +268,34 @@ def _sync_row(
     if row.sent_at is None:
         if not row.gmail_draft_id or _draft_exists(service, user, row.gmail_draft_id):
             return
-        state = read_thread(_thread(service, user, row.gmail_thread_id))
+        state = read_thread(
+            _thread(service, user, row.gmail_thread_id), row.recipient or lead.email
+        )
         if state.sent_at is None:
             row.gmail_draft_id = None  # the draft was deleted instead of sent
             counts["deleted"] += 1
             return
         row.sent_at = state.sent_at
-        if not row.is_followup:
-            row.followup_due_at = followup_due_at(
-                state.sent_at, settings.outreach.followup_after_days
-            )
         counts["sent"] += 1
         _relabel(service, settings, row.gmail_thread_id, lead, row.stage)
     else:
-        state = read_thread(_thread(service, user, row.gmail_thread_id))
+        state = read_thread(
+            _thread(service, user, row.gmail_thread_id), row.recipient or lead.email
+        )
 
+    if mode == "sent_sync":
+        return
     recipient = row.recipient or lead.email
     if state.bounced and not row.bounced:
         row.bounced = True
         counts["bounced"] += 1
         if recipient:
             suppress(session, recipient, "hard_bounce")
-        _delete_pending_followup(service, settings, session, lead.lead_id)
+        _delete_pending_followup(service, settings, session, lead.lead_id, row.mailbox_id)
     if state.replied_at and row.replied_at is None:
         row.replied_at, row.stage = state.replied_at, Stage.REPLIED
         counts["replied"] += 1
-        _delete_pending_followup(service, settings, session, lead.lead_id)
+        _delete_pending_followup(service, settings, session, lead.lead_id, row.mailbox_id)
         _relabel(service, settings, row.gmail_thread_id, lead, Stage.REPLIED)
     if state.opted_out and not row.opted_out:
         row.opted_out, row.stage = True, Stage.OPTED_OUT
@@ -368,27 +305,17 @@ def _sync_row(
         _relabel(service, settings, row.gmail_thread_id, lead, Stage.OPTED_OUT)
     session.commit()
 
-    if (
-        row.is_followup
-        or row.bounced
-        or row.replied_at
-        or row.opted_out
-        or row.followup_due_at is None
-        or row.followup_due_at > now
-        or lead.status != LeadStatus.ACTIVE
-        or lead.sanctions_hit
-    ):
-        return
-    keys = [k.lower() for k in (recipient, lead.phone_e164) if k]
-    if session.scalar(select(exists().where(Suppression.email_or_phone.in_(keys)))):
-        return
-    if _follow_up(service, settings, session, row, lead, state):
-        counts["followups"] += 1
 
-
-def sync(*, now: datetime | None = None, service: Any = None) -> dict[str, int]:
-    """One pass over the Gmail threads of drafted leads. Creates drafts, never sends."""
-    settings = get_settings()
+def sync(
+    *,
+    now: datetime | None = None,
+    service: Any = None,
+    settings: Settings | None = None,
+    slot: int = 1,
+    mode: str = "both",
+) -> dict[str, int]:
+    """One pass over the Gmail threads of drafted leads. Records confirmed mailbox events."""
+    settings = settings or get_settings()
     now = now or datetime.now(UTC)
     counts = dict.fromkeys(
         ("sent", "deleted", "replied", "opted_out", "bounced", "followups", "failed"), 0
@@ -402,7 +329,9 @@ def sync(*, now: datetime | None = None, service: Any = None) -> dict[str, int]:
     with session_scope() as session:
         rows = session.scalars(
             select(Outreach.id).where(
-                Outreach.channel == "email",
+                Outreach.channel == "email", Outreach.mailbox_id == slot,
+                (Outreach.sent_at.is_(None) if mode == "sent_sync" else
+                 Outreach.sent_at.is_not(None) if mode == "reply_sync" else true()),
                 Outreach.gmail_thread_id.is_not(None),
                 Outreach.opted_out.is_(False),
                 (Outreach.sent_at.is_(None) & Outreach.gmail_draft_id.is_not(None))
@@ -415,7 +344,7 @@ def sync(*, now: datetime | None = None, service: Any = None) -> dict[str, int]:
             with session_scope() as session:
                 row = session.get(Outreach, row_id)
                 if row:
-                    _sync_row(service, settings, session, row, now, counts)
+                    _sync_row(service, settings, session, row, now, counts, mode)
         except Exception as exc:  # one bad thread must not stop the opt-outs of the others
             counts["failed"] += 1
             log.warning("gmail_sync_failed", outreach_id=row_id, error=repr(exc))

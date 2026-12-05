@@ -115,7 +115,7 @@ def drafts(
 
 @app.command()
 def sync() -> None:
-    """Sync Gmail: sent / replied / bounced / opted out, follow-up drafts."""
+    """Sync confirmed sends, replies, bounces and opt-outs."""
     from leads.outreach.gmail_sync import sync as gmail_sync
 
     _run(gmail_sync)

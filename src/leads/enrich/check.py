@@ -145,6 +145,16 @@ def changes(
         "website_reason": check.reason,
         "website_checked_at": check.checked_at,
     }
+    if not guessed and check.status == WebsiteStatus.BROKEN:
+        prior = (lead.website_reason or "").startswith("Unconfirmed failure:") or (
+            lead.website_status == WebsiteStatus.BROKEN and bool(lead.assessment_source)
+        )
+        elapsed = check.checked_at - lead.website_checked_at if lead.website_checked_at else None
+        if not prior or not elapsed or elapsed.total_seconds() < 86400:
+            values["website_status"] = None
+            values["website_reason"] = f"Unconfirmed failure: {check.reason}"
+        else:
+            values["assessment_source"] = lead.website
     if check.status == WebsiteStatus.NONE:
         return values
     if guessed:
