@@ -1,0 +1,126 @@
+{
+  "company": "Clicksone",
+  "website": "https://clicksone.com/",
+  "behance": "https://www.behance.net/Makkin-sol",
+  "fiverr": "https://www.fiverr.com/webzyashu?source=gig_page",
+  "price": 100,
+  "services": {
+    "Branding & Brand Identity": [
+      "Brand strategy",
+      "Logo design",
+      "Visual identity",
+      "Brand guidelines",
+      "Rebranding",
+      "Brand identity systems"
+    ],
+    "UI/UX Design": [
+      "UX research",
+      "UI design",
+      "Product design",
+      "App design",
+      "UX audits",
+      "User flows",
+      "Wireframes",
+      "Prototypes",
+      "Design systems"
+    ],
+    "Website & Web Design": [
+      "Website design",
+      "Website development",
+      "Landing pages",
+      "CMS setup",
+      "Responsive website design",
+      "Technical SEO"
+    ],
+    "Presentation Design": [
+      "Pitch decks",
+      "Investor presentations",
+      "Keynote presentations",
+      "Sales decks",
+      "Presentation templates",
+      "Presentation redesign"
+    ],
+    "Print & Publication": [
+      "Book covers",
+      "Interior layouts",
+      "Magazines",
+      "Reports",
+      "Brochures",
+      "Editorial design",
+      "Print-ready designs"
+    ],
+    "Motion Graphics": [
+      "Explainer animation",
+      "Logo animation",
+      "2D motion graphics",
+      "UI motion",
+      "Kinetic typography",
+      "Social media animations"
+    ],
+    "Video & Multimedia": [
+      "Video editing",
+      "Talking-head edits",
+      "Reels and shorts",
+      "Color and sound",
+      "AI video",
+      "2D animation",
+      "3D animation",
+      "Visual effects"
+    ],
+    "Graphic Design": [
+      "Marketing collateral",
+      "Infographics",
+      "Brochures",
+      "Posters",
+      "Brand assets",
+      "Promotional graphics"
+    ],
+    "Illustration & Art": [
+      "Character design",
+      "Icon sets",
+      "Editorial illustration",
+      "Product illustration",
+      "Concept art",
+      "Custom illustrations"
+    ],
+    "Social Media Design": [
+      "Post templates",
+      "Carousel designs",
+      "Story designs",
+      "Advertising creatives",
+      "Campaign kits",
+      "Social media graphics"
+    ],
+    "Advertising & Marketing": [
+      "Campaign concepts",
+      "Paid social advertising creatives",
+      "Display advertisements",
+      "Launch assets",
+      "A/B creative designs",
+      "Marketing campaign visuals"
+    ],
+    "Ecommerce Design": [
+      "Shopify design",
+      "Product page design",
+      "Store banners",
+      "Checkout UX",
+      "Product visuals",
+      "Online store redesign"
+    ],
+    "Email & Newsletter": [
+      "Newsletter templates",
+      "Email campaign design",
+      "Automation flows",
+      "Klaviyo design",
+      "Mailchimp design",
+      "Responsive email design"
+    ],
+    "Fashion & Apparel": [
+      "Apparel graphics",
+      "Lookbooks",
+      "Tech packs",
+      "Labels and tags",
+      "Fashion campaign visuals"
+    ]
+  }
+}

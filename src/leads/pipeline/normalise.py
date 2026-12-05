@@ -15,6 +15,7 @@ import polars as pl
 import tldextract
 from phonenumbers import PhoneNumberFormat, PhoneNumberType
 
+from leads.contact import usable_email, usable_phone
 from leads.settings import CategoryConfig, FilterConfig, load_filters
 
 # --- phone -----------------------------------------------------------------------------
@@ -357,7 +358,9 @@ def normalise_record(row: dict[str, Any], categories: CategoryConfig) -> dict[st
     listing_url = None
     if is_platform(website, load_filters()):
         website, listing_url = None, website
-    email = (row.get("email") or "").strip().lower() or None
+    email = usable_email(row.get("email"))
+    if phone and not usable_phone(phone.e164):
+        phone = None
     return {
         "source": row["source"],
         "source_record_id": str(row["source_record_id"]),

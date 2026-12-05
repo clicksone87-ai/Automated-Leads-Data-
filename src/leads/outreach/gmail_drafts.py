@@ -47,7 +47,7 @@ def candidates_query(limit: int, *, include_unknown_age: bool) -> Select[Lead]:
     conditions = [
         Lead.status == LeadStatus.ACTIVE,
         Lead.email.is_not(None),
-        Lead.website_status.is_not(None),
+        Lead.email_permission.is_not(None),
         Lead.sanctions_hit.is_(false()),
         ~exists().where(Outreach.lead_id == Lead.lead_id),
         ~exists().where(Suppression.email_or_phone == Lead.email),
@@ -101,7 +101,7 @@ def mailbox_room(service: Any, user: str, limit: int) -> int:
     room = limit
     users = service.users()
     since = int(time.time()) - 86400
-    listings = (
+    listings: tuple[tuple[Any, str, dict[str, Any]], ...] = (
         (users.drafts(), "drafts", {}),
         (users.messages(), "messages", {"labelIds": ["SENT"], "q": f"after:{since}"}),
     )
@@ -122,6 +122,28 @@ def mailbox_room(service: Any, user: str, limit: int) -> int:
             if not page:
                 break
     return max(room, 0)
+
+
+def inventory_available(service: Any, user: str, maximum: int) -> bool:
+    """Count actual Gmail draft IDs up to the cap, including manually created drafts."""
+    total = 0
+    page = None
+    while total < maximum:
+        result = execute(
+            service.users()
+            .drafts()
+            .list(
+                userId=user,
+                maxResults=min(500, maximum - total),
+                pageToken=page,
+                fields="nextPageToken,drafts(id)",
+            )
+        )
+        total += len(result.get("drafts", []))
+        page = result.get("nextPageToken")
+        if not page:
+            break
+    return total < maximum
 
 
 def create_daily_drafts(batch_size: int | None = None, *, dry_run: bool = False) -> dict[str, int]:

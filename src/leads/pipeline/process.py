@@ -22,7 +22,16 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
 from leads.db import finish_run, lock_leads, session_scope
-from leads.models import Lead, LeadSource, LeadStatus, Outreach, Run, point_ewkt
+from leads.models import (
+    GeneratedEmail,
+    ImportExclusion,
+    Lead,
+    LeadSource,
+    LeadStatus,
+    Outreach,
+    Run,
+    point_ewkt,
+)
 from leads.pipeline.age import AgeEvidence, AgeResult, keep_lead, resolve_age
 from leads.pipeline.match import (
     MatchRecord,
@@ -316,6 +325,7 @@ class ExistingLead:
     age_source: str | None
     age_unknown: bool
     contacted: bool
+    status: str = "active"
 
 
 def _chunks[T](items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -351,6 +361,7 @@ def _existing_leads(session: Session, ids: Sequence[str], chunk: int) -> dict[st
             Lead.age_source,
             Lead.age_unknown,
             contacted,
+            Lead.status,
         ).where(Lead.lead_id.in_(part))
         for row in session.execute(stmt):
             found[row[0]] = ExistingLead(*row)
@@ -390,7 +401,9 @@ def _upsert_leads(session: Session, leads: Sequence[dict[str, Any]], chunk: int)
     for column in (Lead.website_status, Lead.website_reason, Lead.website_checked_at):
         changes[column.key] = case((moved, null()), else_=column)
     changes["updated_at"] = func.now()
-    upsert = stmt.on_conflict_do_update(index_elements=["lead_id"], set_=changes)
+    upsert = stmt.on_conflict_do_update(
+        index_elements=["lead_id"], set_=changes, where=Lead.status != "archived"
+    )
     for part in _chunks(leads, chunk):
         session.execute(upsert, list(part))
 
@@ -434,7 +447,15 @@ def _merge_away(session: Session, pairs: Sequence[tuple[str, str]]) -> None:
             .values(lead_id=survivor)
             .execution_options(synchronize_session=False)
         )
-        session.execute(delete(Lead).where(Lead.lead_id == loser))
+        history = exists().where(Outreach.lead_id == loser) | exists().where(
+            GeneratedEmail.lead_id == loser
+        )
+        if session.scalar(select(history)):
+            session.execute(
+                update(Lead).where(Lead.lead_id == loser).values(status=LeadStatus.CLOSED)
+            )
+        else:
+            session.execute(delete(Lead).where(Lead.lead_id == loser))
 
 
 def _retire(session: Session, retired: Sequence[tuple[str, AgeResult]]) -> None:
@@ -528,18 +549,53 @@ def write_matched_clusters(
     claimed: set[str] = set()
     dropped: list[tuple[str, str]] = []
 
+    excluded_keys: set[tuple[str, str]] = set()
+    by_source: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        by_source[row["source"]].append(row["source_record_id"])
+    for source, keys in by_source.items():
+        for part in _chunks(keys, chunk):
+            excluded_keys.update(
+                (source, k)
+                for k in session.scalars(
+                    select(ImportExclusion.record_key).where(
+                        ImportExclusion.source == source, ImportExclusion.record_key.in_(part)
+                    )
+                )
+            )
     candidates = []
     for members in clusters:
         if any(data.current[i] for i in members):
             group = [rows[i] for i in members]
             candidates.append((members, group, resolve_age(age_evidence(group, captures))))
+    natural_ids = [
+        lead_id_for_cluster([matches[i] for i in members]) for members, _, _ in candidates
+    ]
+    excluded_ids = {
+        key
+        for part in _chunks(natural_ids, chunk)
+        for key in session.scalars(
+            select(ImportExclusion.record_key).where(
+                ImportExclusion.source == "lead_id", ImportExclusion.record_key.in_(part)
+            )
+        )
+    }
     # Too-old clusters go last, so they never take a lead that a kept cluster still needs.
     candidates.sort(key=lambda c: not _keep(c[2], settings))
 
     for members, group, fresh in candidates:
+        if any((r["source"], r["source_record_id"]) in excluded_keys for r in group):
+            counts["previously_deleted"] += 1
+            continue
         ids = {known_ids.get((r["source"], r["source_record_id"])) for r in group}
         # A lead whose records now fall into two clusters stays with the first of them.
         existing = [stored[i] for i in sorted(x for x in ids if x) if i not in claimed]
+        if any(e.status == "archived" for e in existing):
+            counts["previously_deleted"] += 1
+            continue
+        if not existing and not any(r.get("email") or r.get("phone_e164") for r in group):
+            counts["uncontactable"] += 1
+            continue
         first_seen = min((e.first_seen for e in existing if e.first_seen), default=seen_at)
         age = combine_age(fresh, existing, first_seen)
 
@@ -556,6 +612,9 @@ def write_matched_clusters(
             counts["updated"] += 1
         else:
             lead_id = lead_id_for_cluster([matches[i] for i in members])
+            if lead_id in excluded_ids:
+                counts["previously_deleted"] += 1
+                continue
             if lead_id in claimed or lead_id in stored:
                 # Split-off cluster whose natural id is taken: derive one from a free record.
                 lead_id = _free_id([matches[i] for i in members], claimed | stored.keys())

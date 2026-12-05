@@ -14,6 +14,7 @@ from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from leads.contact import usable_email
 from leads.db import session_scope
 from leads.models import (
     GeneratedEmail,
@@ -23,9 +24,9 @@ from leads.models import (
     Stage,
     Suppression,
 )
-from leads.outreach import ai
+from leads.outreach import ai, campaign
 from leads.outreach.gmail_api import execute
-from leads.outreach.gmail_drafts import build_mime, create_draft
+from leads.outreach.gmail_drafts import build_mime, create_draft, inventory_available, mailbox_room
 from leads.outreach.labels import ensure_labels, labels_for_lead
 from leads.outreach.phrases import LANGUAGES, display_name, lead_language, readable
 from leads.pipeline.sanctions import current_screen
@@ -83,57 +84,22 @@ def blockers(session: Session, lead: Lead, settings: Settings) -> list[str]:
         )
     ):
         found.append("A draft already exists for this lead or this address.")
-    if not lead.website_status:
+    if not lead.email_permission:
+        found.append("Record email permission and review the applicable disclosure requirements.")
+    if email and not usable_email(email):
+        found.append("A usable business email address is required.")
+    if lead.website and not lead.website_status:
         found.append(
             "The website check could not tell if the site works."
             if lead.website_checked_at
             else "The website has not been checked yet."
         )
-    if lead_language(lead.name, lead.country_iso2) not in LANGUAGES:
-        found.append("Emails in this country's language are not ready yet.")
-    if settings.sender.company in ("", "Your Company"):
-        found.append("The company name is not filled in.")
     return found
-
-
-# The example values from .env.example and settings.yaml, which must never reach a business.
-EXAMPLE_VALUES = frozenset(
-    {
-        "your name",
-        "your full name",
-        "https://www.yourcompany.com",
-        "https://www.yourcompany.com/portfolio",
-        "+92 300 1234567",
-        "street and number, city, postcode, country",
-    }
-)
-
-
-def _real(value: str) -> str:
-    return "" if value.strip().lower() in EXAMPLE_VALUES else value
 
 
 def warnings(settings: Settings) -> list[str]:
-    """Missing sender details: a draft can be made, but should not be sent like this."""
-    sender = settings.sender
-    missing = [
-        label
-        for label, value in (
-            ("sender name", _real(sender.sender_name)),
-            ("phone", _real(sender.company_phone)),
-            ("website", _real(sender.company_website)),
-        )
-        if not value
-    ]
-    found = [f"The signature has no {', '.join(missing)}."] if missing else []
-    address = _real(sender.company_address)
-    if not address:
-        found.append("The signature has the example postal address; the real one is needed.")
-    elif not re.search(r"\d", address):
-        found.append("The signature has only a city; a full postal address is needed.")
-    if _real(sender.mockup_link) != sender.mockup_link:
-        found.append("The mock-up link is the example address.")
-    return found
+    """Campaign identity is supplied by its dedicated company profile."""
+    return []
 
 
 def facts_for(lead: Lead) -> ai.LeadFacts:
@@ -147,24 +113,38 @@ def facts_for(lead: Lead) -> ai.LeadFacts:
         name=display_name(lead.name, language),
         category=category or load_categories().display_name(lead.category_group),
         city=readable(lead.city, language),
-        website_status=lead.website_status or "",
+        website_status=(
+            lead.website_status
+            if lead.website_status not in ("broken", "outdated") or lead.assessment_source
+            else "unverified"
+        )
+        or ("not_listed" if not lead.website else "unknown"),
+        service=campaign.recommend(lead.category, lead.website_status, lead.website),
         website_reason=lead.website_reason,
         domain=lead.domain,
-        language=language,
+        language=language if language in LANGUAGES else "en",
     )
 
 
 def saved_email(session: Session, lead: Lead) -> GeneratedEmail | None:
     """The stored text, unless the website has changed since it was written."""
     row = session.get(GeneratedEmail, lead.lead_id)
-    return row if row and row.website_status == lead.website_status else None
+    if row and row.website_status == facts_for(lead).website_status:
+        try:
+            campaign.validate(row.subject, row.body)
+        except ValueError:
+            return None
+        return row
+    return None
 
 
 def generate(lead_id: str, *, again: bool = False, settings: Settings | None = None) -> ai.Email:
     """Write (or return the stored) email for a lead."""
     settings = settings or get_settings()
+    from leads.workspace import controls
+
     with session_scope() as session:
-        lead = session.get(Lead, lead_id)
+        lead = session.get(Lead, lead_id, with_for_update=True)
         if lead is None:
             raise DraftError("Lead not found")
         if found := blockers(session, lead, settings):
@@ -172,9 +152,13 @@ def generate(lead_id: str, *, again: bool = False, settings: Settings | None = N
         saved = saved_email(session, lead)
         if saved and not again:
             return ai.Email(saved.subject, saved.body, saved.model)
+        free = controls(session)["free_providers"]
+        if not free:
+            raise DraftError(
+                "Confirm the free-tier provider accounts in Settings before generation."
+            )
         facts = facts_for(lead)
-    email = ai.write_email(facts, settings)
-    with session_scope() as session:
+        email = ai.write_email(facts, settings, providers=free)
         session.merge(
             GeneratedEmail(
                 lead_id=lead_id,
@@ -202,8 +186,12 @@ def check_text(subject: str, body: str) -> tuple[str, str]:
         raise DraftError("The subject must be between 3 and 200 characters.")
     if not 40 <= len(body) <= 8000:
         raise DraftError("The email text is too short or too long.")
+    try:
+        campaign.validate(subject, body)
+    except ValueError as exc:
+        raise DraftError(str(exc)) from exc
     if not any(line in body for line in ai.OPT_OUTS):
-        raise DraftError("Keep the last line that says how to opt out.")
+        raise DraftError("Keep the opt-out line.")
     return subject, body
 
 
@@ -240,12 +228,23 @@ def save_to_gmail(
     settings: Settings | None = None,
     service_factory: Callable[[Settings], Any] | None = None,
 ) -> str:
-    """Create the Gmail draft for a lead. Returns the draft id.
+    """Bound concurrent exports across all accounts, including inventory reads and reservations."""
+    with session_scope() as lock:
+        lock.execute(text("SELECT pg_advisory_xact_lock(748369)"))
+        return _export(lead_id, subject, body, settings, service_factory)
 
-    The outreach row is stored before Gmail is called, so a crash or a double click can
-    never lead to two drafts for one lead or one address.
-    """
+
+def _export(
+    lead_id: str,
+    subject: str,
+    body: str,
+    settings: Settings | None,
+    service_factory: Callable[[Settings], Any] | None,
+) -> str:
     settings = settings or get_settings()
+    from leads.models import Mailbox
+    from leads.workspace import available_mailbox, capacity, mailbox_settings, metrics
+
     subject, body = check_text(subject, body)
     with session_scope() as session:
         lead = session.get(Lead, lead_id)
@@ -255,7 +254,20 @@ def save_to_gmail(
             raise DraftError(" ".join(found))
         recipient = str(lead.email).strip().lower()
         name, country = lead.name, lead.country_iso2
-        basis = basis_note(lead)
+        if not country or country == "US":
+            raise DraftError(
+                "Mailbox export requires a reviewed jurisdiction and its required disclosures. "
+                "This campaign has no US postal disclosure."
+            )
+        box = available_mailbox(session, settings)
+        if box is None:
+            raise DraftError("Configure an authorized mailbox and check its operating limits.")
+        from leads.outreach import imap_mailbox
+
+        slot = box.slot
+        imap = box.provider == "imap"
+        settings = mailbox_settings(box, settings)
+        basis = lead.email_permission
         labels = labels_for_lead(
             country_iso2=country,
             category_group=load_categories().display_name(lead.category_group),
@@ -273,27 +285,48 @@ def save_to_gmail(
         raise DraftError("Could not check the email address. Check the internet and try again.")
 
     try:
-        service = (service_factory or _gmail)(settings)
-        check_account(service, settings)
-        ids = ensure_labels(service, labels, settings.gmail_user_id)
+        if imap:
+            if not imap_mailbox.has_room(box, settings):
+                raise DraftError("The mailbox draft inventory is full.")
+        else:
+            service = (service_factory or _gmail)(settings)
+            check_account(service, settings)
+            if not inventory_available(service, settings.gmail_user_id, box.inventory_limit):
+                raise DraftError(
+                    "The Gmail draft inventory is full. The local proposal is available."
+                )
+            if not mailbox_room(service, settings.gmail_user_id, box.operating_limit):
+                raise DraftError("This account has reached its operating limit.")
+            ids = ensure_labels(service, labels, settings.gmail_user_id)
     except DraftError:
         raise
     except Exception as exc:
         log.warning("gmail_unavailable", error=repr(exc))
-        raise DraftError("Gmail is not connected. Sign in to Google again.") from exc
+        raise DraftError(
+            "Mailbox connection failed. Check its authorization and folder settings."
+        ) from exc
 
     try:
         with session_scope() as session:
             # Serialises the daily limit across parallel clicks.
             session.execute(text("SELECT pg_advisory_xact_lock(748301)"))
-            if drafted_today(session) >= settings.batch.drafts_per_day:
-                raise DraftError("Today's limit of drafts is reached.")
+            box = session.get(Mailbox, slot)
+            latest = session.get(Lead, lead_id, with_for_update=True)
+            if not box or not box.enabled or not capacity(box, metrics(session, slot)):
+                raise DraftError("This mailbox has reached its configured capacity.")
+            if (
+                not latest
+                or blockers(session, latest, settings)
+                or (latest.email or "").strip().lower() != recipient
+            ):
+                raise DraftError("The lead's eligibility changed. Review it again.")
             row = Outreach(
                 lead_id=lead_id,
                 channel="email",
-                stage=Stage.FIRST,
+                stage="reserving",
                 recipient=recipient,
-                drafted_at=datetime.now(UTC),
+                mailbox_id=slot,
+                drafted_at=None,
             )
             session.add(row)
             session.flush()
@@ -302,14 +335,15 @@ def save_to_gmail(
         raise DraftError("A draft already exists for this lead or this address.") from exc
 
     try:
-        draft = create_draft(
-            service, build_mime(recipient, subject, body), list(ids.values()),
-            settings.gmail_user_id,
-        )  # fmt: skip
+        mime = build_mime(recipient, subject, body)
+        if imap:
+            draft = imap_mailbox.append(box, settings, mime)
+        else:
+            draft = create_draft(service, mime, list(ids.values()), settings.gmail_user_id)
     except Exception as exc:
         _release(row_id, exc)
         raise DraftError(
-            "Gmail did not confirm the draft. Check the Drafts folder before trying again."
+            "The mailbox did not confirm the draft. Check the Drafts folder before trying again."
         ) from exc
     with session_scope() as session:
         session.execute(
@@ -321,6 +355,8 @@ def save_to_gmail(
             update(Outreach)
             .where(Outreach.id == row_id)
             .values(
+                drafted_at=datetime.now(UTC),
+                stage=Stage.FIRST,
                 gmail_draft_id=draft["id"],
                 gmail_thread_id=draft.get("message", {}).get("threadId"),
             )

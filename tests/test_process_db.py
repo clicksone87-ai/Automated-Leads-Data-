@@ -42,6 +42,8 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def rec(source: str, rid: str, name: str, **kw: Any) -> RawRecord:
+    if source in ("overture", "foursquare") and "phone" not in kw and "email" not in kw:
+        kw["email"] = f"{source}{rid}@fixture.example"
     return RawRecord(source=source, source_record_id=rid, name=name, **{"country_iso2": "MT", **kw})
 
 

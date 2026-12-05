@@ -1,167 +1,27 @@
-# Running on a server
+# Setup and recovery
 
-This guide moves the system from a laptop to one always-on Linux server. The repository
-holds only code and configuration. Leads live in PostgreSQL, so a new server starts with
-an empty database and collects the leads itself (or restores a backup, see step 8).
+Use Docker Engine with Compose v2 and the amd64 PostGIS image. Keep the dashboard and Prefect ports bound to loopback. For a remote machine, use an SSH tunnel to access those ports. Keep the database, backups and source downloads on persistent storage with enough space for full-data indexes and imports.
 
-## 1. Server
+## Installation
 
-| | Minimum | Recommended |
-|---|---|---|
-| CPU | 4 vCPU | 8 vCPU |
-| RAM | 16 GB | 32 GB (a full world collect reads large parquet files in memory) |
-| Disk | 200 GB SSD | 500 GB SSD (raw downloads, OSM extracts, database, 14 days of backups) |
-| OS | Ubuntu 24.04 LTS or any Linux with Docker Engine + Compose v2.24+ | |
+Use the repository's README startup sequence for the database, migrations and dashboard. Maintain the same Compose project name when upgrading an existing installation so it opens the same volume. Keep `.env`, `secrets/`, `data/` and `backups/` private. Allow the dashboard container user to write its data and secrets directories. The worker only needs read access to credentials.
 
-Use an x86-64 (amd64) machine; the PostGIS image has no arm64 build.
+On a large upgraded database, run the following statement once after applying the indexes. It gives PostgreSQL the distribution of the newly added columns before serving interactive queries.
 
-Install Docker Engine and the Compose plugin (https://docs.docker.com/engine/install/),
-then add your user to the `docker` group.
-
-## 2. Code and configuration
-
-```bash
-git clone <repository-url> lead-automation
-cd lead-automation
-cp .env.example .env
-sudo chown -R 1000:1000 data backups   # the containers run as uid 1000
+```sql
+ANALYZE leads (email_permission, whatsapp_permission, assessment_source, status, country_iso2, website_status);
 ```
 
-Edit `.env`:
+## Connect a mailbox
 
-- `POSTGRES_PASSWORD`: a long random password. Use it in `DATABASE_URL` too.
-- `TZ`: the office time zone (for example `Asia/Karachi`). Use the same value for
-  `timezone` in `config/settings.yaml`, because all schedules use it.
-- `GROQ_API_KEY`: free key from console.groq.com, used to write emails.
-- `GEMINI_API_KEY`: free key from aistudio.google.com/apikey. Used by itself when the free
-  Groq limit is used up or Groq is down.
-- `HF_TOKEN`: Hugging Face read token with access to `foursquare/fsq-os-places`.
-- `GMAIL_ACCOUNT`: the Gmail or Google Workspace address that should hold the drafts.
-- `SENDER__*`, `OUTREACH__PRICE` and `OUTREACH__DELIVERY_DAYS`: the sender name, company,
-  website, phone, full postal address, mock-up link, price and delivery time shown in every
-  email. Remove the `# ` in front of each line and fill it in. Until they are filled in,
-  the dashboard warns that a draft should not be sent. The price may stay empty.
-- `OUTREACH__AUTO_DRAFTS=true`: the 07:00 run writes up to `BATCH__DRAFTS_PER_DAY` Gmail
-  drafts by itself (default 50). Turn it on only after the sender details are filled in.
-  A person still reviews and sends each draft in Gmail.
+1. In Email Accounts, save the address and display name in an unused slot, with the slot initially disabled. Select Google OAuth or TLS IMAP.
+2. For Google, configure a desktop OAuth client using the existing private client file or private environment variables. Use Connect Google account in the dashboard on localhost. The callback verifies the account identity and writes the slot token in the private secrets directory. Slot one can use the original matching primary account credentials.
+3. For a domain mailbox supporting TLS IMAP with an app password, create `secrets/imap-N.json` where N is the slot. Supply string fields `email`, `host`, `password`, `drafts` and `sent` with the actual folder names. The optional `inbox` defaults to INBOX. Use port 993. Restrict file access to the operator and containers. The provider must retain Message-ID through manual sending for positive matching.
+4. Set the daily drafts, maximum pending draft inventory and operating budget for that account. Enable the slot. Each account keeps its own drafts and sync history. The service validates the provider mailbox on export. Its operating budget also considers messages outside the application. Configure budgets within the provider's actual allowance. [Google Workspace limits](https://support.google.com/a/answer/166852) · [Personal Gmail limits](https://support.google.com/mail/answer/22839)
+5. Record the business's channel-specific permission and verify the jurisdiction in the business record. Editing contact identity clears its permission. US mailbox export is blocked while the minimal creative lacks the required postal disclosure. The operator reviews other local requirements and WhatsApp consent before approval. [FTC commercial email guidance](https://www.ftc.gov/business-guidance/resources/can-spam-act-compliance-guide-business) · [WhatsApp Business Messaging Policy](https://business.whatsapp.com/policy)
 
-`config/settings.yaml` needs no changes:
+## Backups and rollback
 
-- `collect.countries` is `[]`: every country in `config/countries.yaml` is collected.
-  All sources are switched on under `sources:`: Overture, Foursquare, OpenStreetMap and
-  the registries of the UK, France, Norway, Australia, Canada, Finland, Estonia, Czechia,
-  New York and Colorado. The registry downloads alone take several GB in `data/registries/`.
-- `website.user_agent`: optionally add the company website, so site owners can see who checks them.
+Keep a tested PostgreSQL backup and copies of your private configuration on protected storage. The optional backup service belongs to the `backup` Compose profile. Operator campaign overrides and mailbox credentials live outside PostgreSQL and require separate backups.
 
-## 3. Google sign-in (Gmail drafts)
-
-If the system already runs signed in to the same Gmail account elsewhere, copy
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REFRESH_TOKEN` from that `.env`
-(`python -m leads.google_auth --print-env` prints them) and skip this step.
-
-Otherwise:
-
-1. In Google Cloud Console, enable the **Gmail API** and create an OAuth client ID of
-   type **Desktop app**. Save the JSON as `secrets/client_secret.json`.
-2. On the OAuth consent screen, choose **Publish app**. In "Testing" mode the sign-in
-   expires after 7 days.
-3. Run `docker compose run --rm auth`, open the printed URL and approve access. Then
-   paste the `http://localhost:8765/?code=…` address back into the terminal. This
-   writes `secrets/token.json`.
-
-## 4. Start
-
-```bash
-docker compose up -d --build
-docker compose ps
-```
-
-That is all. On start the worker creates or updates the database tables. When no full
-collect has finished in the last 35 days (always true on a new server), it starts the
-collect right away instead of waiting for the 1st of the month. The website checker
-starts with it and works through the leads as they arrive.
-
-Running services:
-
-| Service | Does |
-|---|---|
-| `db` | PostgreSQL 16 + PostGIS |
-| `prefect-server` | schedules and run history, UI on port 4200 |
-| `worker` | runs the scheduled flows (monthly collect, daily dates/drafts, Gmail sync, backup check) |
-| `checker` | checks lead websites all day long |
-| `app` | lead dashboard on port 3300 |
-| `backup` | nightly `pg_dump` to `./backups` |
-
-## 5. First full load
-
-The first collect starts by itself (see step 4). It downloads every source, loads and
-deduplicates the leads, screens them against the sanctions list and closes leads that
-disappeared. A whole-world run takes many hours and fills a large part of the disk.
-Follow it in the Prefect UI or with `docker compose logs -f worker`. If one source cannot
-be reached, the others still load and an alert lands in the Gmail inbox.
-
-To start a collect by hand at any time:
-
-```bash
-docker compose exec worker prefect deployment run 'monthly-collect/monthly-collect'
-```
-
-To load a few countries first:
-
-```bash
-docker compose run --rm worker leads collect -c AE -c SA     # prints run_id=…
-docker compose run --rm worker leads filter <run_id>
-```
-
-The monthly run includes OpenStreetMap, which downloads one extract file per country
-into `data/osm/`. To load only OpenStreetMap for a country, add `-s osm`.
-
-## 6. Opening the dashboard
-
-The dashboard and the Prefect UI have no login, and both listen on `127.0.0.1` only.
-Do not open them to the internet. Reach them through an SSH tunnel from your own computer:
-
-```bash
-ssh -L 3300:localhost:3300 -L 4200:localhost:4200 user@server
-```
-
-Then open http://localhost:3300 (dashboard) and http://localhost:4200 (Prefect).
-
-For office-wide access, put a reverse proxy with a login (for example Caddy with basic
-auth, or a VPN) in front of port 3300.
-
-## 7. Updates
-
-```bash
-git pull
-docker compose up -d --build
-```
-
-The worker applies new database migrations by itself. After changing only `config/settings.yaml`, run `docker compose restart worker checker app`.
-
-## 8. Moving existing leads from another machine (optional)
-
-On the old machine, `./backups/` holds a nightly dump (`leads_YYYYMMDD_HHMM.dump`). Copy
-one dump to the server's `./backups/` with a file transfer tool (not git). Then restore it:
-
-```bash
-docker compose stop worker checker app
-docker compose exec -T db pg_restore -U leads -d leads --clean --if-exists < backups/leads_YYYYMMDD_HHMM.dump
-docker compose start worker checker app
-```
-
-The restored leads show at once. The next monthly run updates them.
-
-## 9. Backups
-
-Dumps older than 14 days are deleted automatically. Copy `./backups/` off the server
-regularly, for example to Google Drive or another server. A disk failure loses
-everything that exists only on the server.
-
-## 10. Before the first real emails
-
-- The sender name, phone, website, price and postal address are set in `.env`.
-- The Gmail account is the company account, and the Google app is published.
-- The email rules for each target country have been checked by the company.
-
-The system only creates Gmail drafts. A person reviews and sends each email.
+On the December 2026 laptop deployment the pre-upgrade app image was preserved as `lead-automation-worker:baseline-994d7c6`. For application rollback, stop the worker and scheduler, set `LEADS_IMAGE` to that tag in the current shell, and run `docker compose up -d --no-build --no-deps app`. Leave the additive database schema in place and restrict writes from the old application. Restore the current application by clearing that image override and recreating the app. For a database rollback, restore a dated backup into a separate volume and verify record and outreach counts before switching over. A downgrade can discard new fields, agreements and ownership information.

@@ -9,7 +9,7 @@ const country = (c) => { try { return c ? regions.of(c) : 'Unknown'; } catch { r
 const day = (s) => (s ? new Date(s).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '');
 const when = (s) => (s ? new Date(s).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
 const SOURCE = { overture: 'Overture Maps', foursquare: 'Foursquare', companies_house: 'Companies House (UK)', osm: 'OpenStreetMap', sirene: 'SIRENE (France)', brreg: 'Brønnøysund (Norway)', abn: 'ABN (Australia)', canada: 'Corporations Canada', prh: 'PRH (Finland)', rik: 'e-Business Register (Estonia)', res: 'RES (Czechia)', us_ny: 'NY Department of State', us_co: 'Colorado Secretary of State', directories: 'Directories', registry: 'Company registry', wayback: 'Web archive', copyright: 'Website copyright year', website: 'Founding year on website', years_in_business: 'Years in business' };
-const WEB = { working: 'Working', broken: 'Broken', parked: 'Parked', redirect_social: 'Social page only', none: 'No website found', unsure: 'Could not tell' };
+const WEB = { working: 'Working', broken: 'Broken', parked: 'Parked', redirect_social: 'Social page only', none: 'None listed', verified_none: 'Confirmed absent', outdated: 'Verified outdated', unverified: 'Needs verification', unsure: 'Could not tell' };
 const webState = (r) => (r.website_status ? WEB[r.website_status] : r.website_checked_at ? WEB.unsure : 'Not checked');
 const WEB_TONE = { working: 'green', broken: 'red', parked: 'orange', redirect_social: 'violet', none: 'blue', unsure: 'gray' };
 const GROUP_TONE = { food_drink: 'orange', beauty_wellness: 'violet', health_medical: 'teal', retail: 'blue', automotive: 'gray', fitness_sports: 'green', hospitality: 'teal', pets: 'orange', education: 'blue', real_estate: 'green', professional_services: 'violet', events_entertainment: 'red', trades_construction: 'orange', home_services: 'teal' };
@@ -26,6 +26,10 @@ const chip = (text, tone) => h('span', { class: 'chip t-' + (tone || 'gray') }, 
 const webChip = (r) => (r.website_status || r.website_checked_at ? chip(webState(r), WEB_TONE[r.website_status || 'unsure']) : h('small', {}, 'Not checked'));
 const src = (s) => SOURCE[s] || s;
 let opts = null;
+let debounce;
+const pageCache = new Map();
+let requestController;
+const routeQueries = {};
 
 // All page text goes in as text nodes: lead data comes from outside sources.
 function h(tag, props, ...kids) {
@@ -40,13 +44,21 @@ function h(tag, props, ...kids) {
   return el;
 }
 async function api(path, init) {
-  const r = await fetch('/api/' + path, init);
+  const directory = !init && path.startsWith('leads?');
+  const cache = !init && (directory || ['overview','progress','workspace','country-work','accounts'].includes(path) || path.startsWith('activity/'));
+  const saved = pageCache.get(path);
+  if(cache && saved && Date.now()-saved.time<(directory?60000:10000)) return saved.data;
+  if(init?.method === 'POST') pageCache.clear();
+  if(directory) {requestController?.abort(); requestController=new AbortController();}
+  const r = await fetch('/api/' + path, directory ? {signal:requestController.signal} : init);
   if (!r.ok) {
     let msg = 'The dashboard could not load this. Check that the database is running.';
     try { const d = (await r.json()).detail; if (typeof d === 'string') msg = d; } catch { /* not JSON */ }
     throw new Error(msg);
   }
-  return r.json();
+  const data=await r.json();
+  if(cache) {if(pageCache.size>32) pageCache.delete(pageCache.keys().next().value);pageCache.set(path,{data,time:Date.now()});}
+  return data;
 }
 function safeLink(url, label) {
   let u;
@@ -90,19 +102,30 @@ function columns(rows, go) {
   })), h('div', { class: 'colx', 'aria-hidden': 'true' }, rows.map((r) => h('span', {}, r.key)))];
 }
 async function overviewPage() {
-  const d = await api('overview'), t = d.totals;
+  const [d, progress, workspace, distribution] = await Promise.all([api('overview'), api('progress'), api('workspace'), api('country-work')]);
+  const daily = table([
+    {label:'Today', get:r=>r[0]}, {label:'Completed', num:true, get:r=>num(r[1])}
+  ], [['Businesses processed',progress.processed],['Email drafts',progress.drafts],['Confirmed email sends',progress.sent],['WhatsApp prepared',progress.prepared],['WhatsApp contacted',progress.contacted],['Replies',progress.replies]]);
+  const goals = workspace.preferences;
+  const progressCard = h('div',{class:'card gap'},h('h2',{},'Daily workload'),daily,
+    h('p',{class:'muted'},'Remaining today · '+Math.max(0,goals.email_goal-progress.drafts)+' email · '+Math.max(0,goals.phone_goal-progress.prepared)+' phone'),
+    h('p',{class:'muted'},num(progress.month_processed)+' businesses with outreach prepared this month · 24 working days · 6 hours per day'));
+  if (d.pending) return [...head('Overview','The first database summary is being calculated.'),progressCard];
+  const t = d.totals;
   const go = (f) => { location.hash = 'leads?' + new URLSearchParams(f); };
   const stat = (value, label, note, f, tone, ico) => h('button', { class: 'stat t-' + tone, onclick: () => go(f) }, h('span', { class: 'ico' }, icon(ICON[ico])), h('b', {}, num(value)), h('span', {}, label), h('small', {}, note));
   return [
-    ...head('Overview', 'Every business collected so far. Click a number or a bar to see those leads.'),
+    ...head('Overview', 'Active contactable businesses · Updated ' + when(d.refreshed_at)),
     d.troubles.length > 0 && h('div', { class: 'notice bad', role: 'alert' }, 'Needs attention:', h('ul', {}, d.troubles.map((x) => h('li', {}, x)))),
     t.checked < t.total && h('div', { class: 'notice' }, num(t.checked) + ' of ' + num(t.total) + ' leads have had their website checked. Until then, “no website listed” means no source gave one, not that the business has none.'),
+    d.quality && h('p',{class:'muted'},num(d.quality.records)+' business records · '+num(d.quality.neither)+' without usable contact details · '+num(t.both)+' active with both email and phone'),
     h('div', { class: 'stats' },
       stat(t.total, 'All leads', d.countries.length + ' countries', {}, 'blue', 'all'),
-      stat(t.dated, 'Opening date known', pct(t.dated, t.total) + ' of all', { age: 'known' }, 'violet', 'date'),
+      stat(t.both, 'Email and phone', pct(t.both, t.total) + ' of active businesses', {email:'yes',phone:'yes'}, 'teal','date'),
       stat(t.email, 'Have an email', pct(t.email, t.total) + ' of all', { email: 'yes' }, 'teal', 'mail'),
       stat(t.phone, 'Have a phone', pct(t.phone, t.total) + ' of all', { phone: 'yes' }, 'orange', 'phone'),
-      stat(t.best, 'Best leads', 'Date, email, no website', { age: 'known', email: 'yes', website: 'not_listed' }, 'green', 'star')),
+      stat(Object.values(distribution.remaining).reduce((a,b)=>a+b,0), 'Eligible leads', 'Permission recorded', {queue:'eligible'}, 'green', 'star')),
+    progressCard,
     h('div', { class: 'card gap countries' }, h('h2', {}, 'Leads by country'), table([
       { label: 'Country', get: (r) => h('button', { class: 'linkbtn', onclick: () => go({ country: r.key }) }, country(r.key)) },
       { label: 'Leads', num: true, get: (r) => num(r.total) },
@@ -115,6 +138,7 @@ async function overviewPage() {
       h('div', { class: 'card' }, h('h2', {}, 'Leads by opening year (date known)'), columns(d.years, (r) => go({ year: r.key }))),
       h('div', { class: 'card t-teal' }, h('h2', {}, 'Leads by type of business'), hbars(d.categories, (r) => opts.categories[r.key] || r.key || 'Unknown', (r) => go({ category: r.key }))),
       d.websites.length > 0 && h('div', { class: 'card' }, h('h2', {}, 'Website check results'), hbars(d.websites, (r) => WEB[r.key] || r.key, (r) => go({ website: r.key }), (r) => WEB_TONE[r.key])),
+      d.services && h('div',{class:'card'},h('h2',{},'Service opportunities'),hbars(d.services,r=>r.key,r=>go({service:r.key}))),
       h('div', { class: 'card t-violet' }, h('h2', {}, 'Top cities'), hbars(d.cities, (r) => r.key, (r) => go({ city: r.key }))),
       h('div', { class: 'card wide' }, h('h2', {}, 'Outreach'), h('div', { class: 'outs' },
         [['Drafted', d.outreach.drafted, 'blue'], ['Sent', d.outreach.sent, 'violet'], ['Replied', d.outreach.replied, 'green'], ['Bounced', d.outreach.bounced, 'orange'], ['Opted out', d.opted_out, 'gray']]
@@ -124,38 +148,51 @@ async function overviewPage() {
 
 // ---- leads
 const PRESETS = [
-  ['All leads', {}],
+  ['All leads', {}], ['New leads', { queue: 'new' }],
   ['Best leads', { age: 'known', email: 'yes', website: 'not_listed' }],
   ['Opening date known', { age: 'known' }],
   ['Has email', { email: 'yes' }],
   ['Email and phone', { email: 'yes', phone: 'yes' }],
 ];
 function leadsPage(params) {
-  const f = Object.fromEntries(params);
+  const [route] = location.hash.slice(1).split('?');
+  const f = { ...(leadScopes[route] || {}), ...Object.fromEntries(params) };
   const set = (change) => {
     const next = { ...f, ...change };
-    if (!('page' in change)) delete next.page;
+    if (!('page' in change)) { delete next.page; delete next.cursor; delete next.reverse; }
     for (const k of Object.keys(next)) if (next[k] === '') delete next[k];
-    location.hash = 'leads?' + new URLSearchParams(next);
+    location.hash = route + '?' + new URLSearchParams(next);
   };
   const pick = (key, label, choices) => h('label', { class: 'f' }, label, h('select', { onchange: (e) => set({ [key]: e.target.value }) },
     h('option', { value: '' }, 'Any'), choices.map(([v, t]) => h('option', { value: v, selected: f[key] === String(v) }, t))));
-  const field = (key, label, type) => h('label', { class: 'f' }, label, h('input', { type, value: f[key] || '', onchange: (e) => set({ [key]: e.target.value }), onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }));
+  const field = (key, label, type) => h('label', { class: 'f' }, label, h('input', { type, value: f[key] || '', oninput: (e) => {clearTimeout(debounce); const value=e.target.value; debounce=setTimeout(()=>set({[key]:value}),380);}, onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }));
   const yes = [['yes', 'Yes'], ['no', 'No']];
-  const { page, sort, ...only } = f;
+  const { page, sort, cursor, reverse, ...only } = f;
   const same = (a) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(only).sort());
   const out = h('div', { 'aria-live': 'polite' }, h('p', { class: 'muted' }, 'Loading leads…'));
-  api('leads?' + new URLSearchParams(f)).then((d) => out.replaceChildren(...leadTable(d, f, set)), (e) => out.replaceChildren(h('p', { class: 'err' }, e.message)));
-  return [
-    ...head('Leads', 'Click a lead for its details, or its email to prepare a message.'),
-    h('div', { class: 'presets' }, PRESETS.map(([label, p]) => h('button', { class: 'btn', 'aria-pressed': String(same(p)), onclick: () => { location.hash = 'leads?' + new URLSearchParams(p); } }, label))),
+  const data=api('leads?' + new URLSearchParams(f));
+  return data.then(d=>{ out.replaceChildren(...leadTable(d,f,set)); return [
+    ...head(routeTitle(route), 'Select a business to review its evidence and contact history.'),
+    route === 'phone' && h('div',{class:'bar'},saveButton('Next eligible phone lead',async()=>{
+      const result=await post('daily-phone');if(!result.lead_id) throw Error('No eligible phone lead remains within today’s goal.');
+      await openLead(result.lead_id);
+    })),
+    route === 'deleted' && h('div',{class:'card gap'},h('h2',{},'Uncontactable records'),saveButton('Review cleanup batch',async()=>{
+      const preview=await api('cleanup');
+      if(!preview.count){alert('No uncontactable records qualify for deletion.');return;}
+      if(confirm('Permanently delete these '+preview.count+' records without usable contacts or outreach history? Source exclusions will be retained.')) {
+        await post('cleanup',{...preview,confirmed:true});await show();
+      }
+    })),
+    route === 'leads' && h('div', { class: 'presets' }, PRESETS.map(([label, p]) => h('button', { class: 'btn', 'aria-pressed': String(same(p)), onclick: () => { location.hash = 'leads?' + new URLSearchParams(p); } }, label))),
     h('div', { class: 'filters' },
       field('q', 'Search name, email, phone or postcode', 'search'),
       pick('country', 'Country', opts.countries.map((c) => [c, country(c)])),
       pick('category', 'Type of business', Object.entries(opts.categories)),
+      pick('service', 'Service', opts.services.map(x=>[x,x])),
       pick('website', 'Website', [['not_listed', 'None listed'], ['listed', 'Listed'], ['unchecked', 'Not checked yet'], ...Object.entries(WEB)]),
       h('label', { class: 'f' }, 'Sort by', h('select', { onchange: (e) => set({ sort: e.target.value }) },
-        [['newest', 'Newest first'], ['oldest', 'Oldest first'], ['name', 'Name'], ['city', 'City']].map(([v, t]) => h('option', { value: v, selected: (sort || 'newest') === v }, t)))),
+        [['id', 'Business ID'], ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['name', 'Name'], ['city', 'City']].map(([v, t]) => h('option', { value: v, selected: (sort || 'id') === v }, t)))),
       h('details', { class: 'more', open: ['city', 'year', 'age', 'email', 'phone', 'source'].some((k) => f[k]) && !PRESETS.some(([, p]) => same(p)) },
         h('summary', {}, 'More filters'), h('div', { class: 'filters' },
           field('city', 'City', 'text'),
@@ -163,32 +200,31 @@ function leadsPage(params) {
           pick('age', 'Opening date', [['known', 'Known'], ['unknown', 'Unknown']]),
           pick('email', 'Email', yes), pick('phone', 'Phone', yes),
           pick('source', 'Source', opts.sources.map((s) => [s, src(s)])),
-          h('button', { class: 'btn', onclick: () => { location.hash = 'leads'; } }, 'Clear all')))),
+          h('button', { class: 'btn', onclick: () => { delete routeQueries.leads; location.hash = 'leads'; } }, 'Clear all')))),
     out,
-  ];
+  ];});
 }
 function siteCell(r) {
   if (!r.website) return h('span', { class: 'muted' }, 'None listed');
   return h('span', { class: 'clip' }, safeLink(r.website, r.domain || r.website));
 }
 function leadTable(d, f, set) {
-  if (!d.total) return [empty('No leads match these filters. Remove one to see more.')];
-  const pages = Math.ceil(d.total / d.page_size);
-  const { page, ...rest } = f;
+  if (!d.leads.length) return [empty('No leads match these filters. Remove one to see more.')];
+  const { page, cursor, reverse, ...rest } = f;
   const pager = () => h('div', { class: 'bar' },
-    h('span', {}, num((d.page - 1) * d.page_size + 1) + '–' + num(Math.min(d.page * d.page_size, d.total)) + ' of ' + num(d.total) + ' leads'),
-    h('span', {}, h('button', { class: 'btn', disabled: d.page <= 1, onclick: () => set({ page: d.page - 1 }) }, 'Previous'), ' ',
-      h('button', { class: 'btn', disabled: d.page >= pages, onclick: () => set({ page: d.page + 1 }) }, 'Next'), ' ',
+    h('span', {}, 'Page ' + num(d.page) + ' · ' + num(d.leads.length) + ' businesses'),
+    h('span', {}, h('button', {class:'btn', disabled:!d.previous, onclick:()=>set({page:d.page-1,cursor:d.previous,reverse:'true'})}, 'Previous'), ' ',
+      h('button',{class:'btn', disabled:!d.next, onclick:()=>set({page:d.page+1,cursor:d.next,reverse:''})}, 'Next'), ' ',
       h('a', { class: 'btn', href: '/api/leads.csv?' + new URLSearchParams(rest), download: 'leads.csv' }, 'Download CSV')));
   return [pager(), h('div', { class: 'tablewrap' }, h('table', {},
-    h('thead', {}, h('tr', {}, ['Business', 'Location', 'Opened', 'Email', 'Phone', 'Website'].map((t) => h('th', { scope: 'col' }, t)))),
+    h('thead', {}, h('tr', {}, ['Business', 'Location', 'Service', 'Email', 'Phone', 'Website', 'Outreach'].map((t) => h('th', { scope: 'col' }, t)))),
     h('tbody', {}, d.leads.map((r) => h('tr', { class: 'click', onclick: (e) => { if (!e.target.closest('a,button')) openLead(r.lead_id); } },
       h('td', { class: 'name' }, h('button', { class: 'linkbtn strong', onclick: () => openLead(r.lead_id) }, r.name), h('div', {}, chip(opts.categories[r.category_group] || 'Other', GROUP_TONE[r.category_group]))),
       h('td', {}, r.city || h('span', { class: 'muted' }, '—'), h('small', {}, country(r.country_iso2))),
-      h('td', {}, r.created_date ? [day(r.created_date), h('small', {}, src(r.age_source))] : h('span', { class: 'muted' }, 'Unknown')),
+      h('td', {}, r.service),
       h('td', {}, r.email ? h('button', { class: 'linkbtn clip', title: 'Email ' + r.email, onclick: () => openEmail(r.lead_id, r.name) }, r.email) : h('span', { class: 'muted' }, '—')),
       h('td', {}, r.phone_e164 ? phoneLink(r.lead_id, r.name, r.phone_e164) : h('span', { class: 'muted' }, '—')),
-      h('td', {}, siteCell(r), h('div', {}, webChip(r)))))))), pager()];
+      h('td', {}, siteCell(r), h('div', {}, webChip(r))),h('td',{},r.draft_status||r.contact_status||'New',h('small',{},r.mailbox||''))))))), pager()];
 }
 
 // ---- side panel
@@ -229,7 +265,7 @@ function openLead(id) {
     return [
       panelHead(d.name, [opts.categories[d.category_group], d.city, country(d.country_iso2)].filter(Boolean).join(', ')),
       d.suppressed && h('div', { class: 'notice' }, 'This contact has opted out. Do not contact them.'),
-      h('p', {}, d.email && h('button', { class: 'btn primary', onclick: () => openEmail(d.lead_id, d.name) }, 'Send email'), ' ',
+      h('p', {}, d.email && h('button', { class: 'btn primary', onclick: () => openEmail(d.lead_id, d.name) }, 'Prepare email'), ' ',
         (d.whatsapp_number || d.phone_e164) && h('button', { class: 'btn', onclick: () => openWhatsApp(d.lead_id, d.name) }, 'WhatsApp')),
       h('h2', {}, 'Contact'), h('dl', {},
         row('Email', d.email || 'None found'), row('Phone', d.phone_e164 ? phoneLink(d.lead_id, d.name, d.phone_e164) : 'None found'),
@@ -237,20 +273,20 @@ function openLead(id) {
         row('Social pages', socials.length && socials.map(([k, v], i) => [i ? ', ' : '', safeLink(v, k)]))),
       h('h2', {}, 'Website'), h('dl', {}, row('Address', d.website ? safeLink(d.website) : 'None listed'), row('Status', webChip(d)), row('Reason', d.website_reason), row('Checked', when(d.website_checked_at))),
       h('h2', {}, 'Business'), h('dl', {}, row('Category', d.category),
-        row('Contact note', d.lawful_basis_note), row('Opened', d.created_date ? day(d.created_date) + ' (from ' + src(d.age_source) + ')' : 'Unknown')),
+        row('Recommended service', d.service), row('Assessment source',d.assessment_source), row('Email permission',d.email_permission), row('WhatsApp permission',d.whatsapp_permission), row('Contact note', d.lawful_basis_note), row('Opened', d.created_date ? day(d.created_date) + ' (from ' + src(d.age_source) + ')' : 'Unknown')),
+      leadControls(d),
       h('h2', {}, 'Where this came from'), h('dl', {}, d.source_records.map((s) => row(src(s.source), 'Record ' + s.source_record_id + ', collected ' + day(s.fetched_at)))),
       d.outreach.length > 0 && [h('h2', { class: 'bar' }, 'Outreach'), h('dl', {}, d.outreach.map((o) => o.channel === 'whatsapp' ? row('WhatsApp', 'Opened ' + when(o.drafted_at)) : row(o.stage, 'Drafted ' + when(o.drafted_at) + (o.sent_at ? ', sent ' + when(o.sent_at) : ''))))],
     ].flat(2).filter(Boolean);
   });
 }
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'leads' }, body: body && JSON.stringify(body) });
-const GMAIL_DRAFTS = 'https://mail.google.com/mail/#drafts';
 function openEmail(id, name) {
   const path = 'leads/' + encodeURIComponent(id);
   return loadPanel('Email ' + name, path + '/email', (d) => {
     const view = h('button', { class: 'btn', onclick: () => openLead(id) }, 'View lead');
     const top = [panelHead('Email ' + name, d.to || 'No email address')];
-    if (d.drafted) return [...top, h('p', {}, 'A draft has been saved for this lead. Review and send it in Gmail.'), h('a', { class: 'btn primary', href: GMAIL_DRAFTS, target: '_blank', rel: 'noopener noreferrer' }, 'Open Gmail drafts'), ' ', view];
+    if (d.drafted) return [...top, h('p', {}, 'Open the Drafts folder in the mailbox that owns this proposal.'), view];
     if (d.blockers.length) return [...top, h('div', { class: 'notice' }, 'This lead cannot be emailed:', h('ul', {}, d.blockers.map((b) => h('li', {}, b)))), view];
     const msg = h('p', { role: 'status' });
     const subject = h('input', { type: 'text', id: 'mail-subject', dir: 'auto' });
@@ -265,85 +301,53 @@ function openEmail(id, name) {
       busy(false);
     } }, 'Write email with AI');
     const saveBtn = h('button', { class: 'btn primary', disabled: !d.gmail, onclick: async () => {
-      busy(true); say('Saving to Gmail…');
+      busy(true); say('Saving to the mailbox…');
       try {
         await post(path + '/draft', { subject: subject.value, body: body.value });
-        form.replaceChildren(h('p', {}, 'Saved. The email is now in your Gmail drafts. Nothing has been sent.'), h('a', { class: 'btn primary', href: GMAIL_DRAFTS, target: '_blank', rel: 'noopener noreferrer' }, 'Open Gmail drafts'));
+        form.replaceChildren(h('p', {}, 'Saved to the owning mailbox. Open its Drafts folder to review the proposal.'));
         writeBtn.hidden = true; say('');
       } catch (e) { say(e.message, true); busy(false); }
-    } }, 'Save to Gmail drafts');
+    } }, 'Save to mailbox drafts');
     const form = h('div', { class: 'compose', hidden: true }, h('label', { class: 'f' }, 'Subject', subject), h('label', { class: 'f' }, 'Email', body), saveBtn);
     if (d.email) fill(d.email);
     return [...top,
       d.warnings.length > 0 && h('div', { class: 'notice' }, 'Before sending:', h('ul', {}, d.warnings.map((w) => h('li', {}, w)))),
       !d.ai && h('div', { class: 'notice' }, 'AI writing is not connected: add GROQ_API_KEY (and GEMINI_API_KEY as a backup) to .env and restart the dashboard.'),
-      !d.gmail && h('div', { class: 'notice' }, 'Gmail is not connected yet, so drafts cannot be saved. See Setup.'),
+      !d.gmail && h('div', { class: 'notice' }, 'Enable an authorized mailbox with remaining capacity in Email Accounts.'),
       d.language && h('p', {}, 'Language: ', chip(d.language, 'blue')),
       d.language && !d.language.includes('English') && h('div', { class: 'notice' }, 'Ask someone who reads this language to check the text before sending.'),
       msg, form, h('p', {}, writeBtn, ' ', view)].filter(Boolean);
   });
 }
 
-// Clicking a phone number opens the WhatsApp chat straight away with the message filled in.
-// WhatsApp, not this tool, shows "not on WhatsApp / Invite" for numbers without an account.
-// If something needs a look first (opt-out, missing sender name), the WhatsApp panel opens.
-const phoneLink = (id, name, number) => h('button', {
-  class: 'linkbtn', title: 'Open WhatsApp chat with ' + number,
-  onclick: (e) => { e.stopPropagation(); quickWhatsApp(id, name); },
-}, number);
-async function quickWhatsApp(id, name) {
-  const path = 'leads/' + encodeURIComponent(id) + '/whatsapp';
-  const win = window.open('about:blank', '_blank');  // opened in the click, so it is not blocked
-  try {
-    const d = await api(path);
-    if (d.blockers.length || d.warnings.length || !d.number) { win?.close(); return openWhatsApp(id, name); }
-    const url = 'https://wa.me/' + d.number.replace(/\D/g, '') + '?text=' + encodeURIComponent(d.text);
-    if (win) { win.opener = null; win.location.href = url; } else window.location.href = url;
-    post(path).catch(() => { /* the chat is open; recording it is best effort */ });
-  } catch {
-    win?.close();
-    return openWhatsApp(id, name);
-  }
-}
-
-function openWhatsApp(id, name) {
-  const path = 'leads/' + encodeURIComponent(id) + '/whatsapp';
-  return loadPanel('WhatsApp ' + name, path, (d) => {
-    const view = h('button', { class: 'btn', onclick: () => openLead(id) }, 'View lead');
-    const top = [panelHead('WhatsApp ' + name, d.number || 'No WhatsApp number')];
-    if (d.blockers.length) return [...top, h('div', { class: 'notice' }, 'This lead cannot get a WhatsApp message:', h('ul', {}, d.blockers.map((b) => h('li', {}, b)))), view];
-    const msg = h('p', { role: 'status', class: 'muted' });
-    const body = h('textarea', { id: 'wa-body', rows: 10, dir: 'auto' });
-    body.value = d.text;
-    const digits = d.number.replace(/\D/g, '');
-    const link = h('a', { class: 'btn primary', target: '_blank', rel: 'noopener noreferrer' }, 'Open in WhatsApp');
-    const update = () => { link.href = 'https://wa.me/' + digits + '?text=' + encodeURIComponent(body.value); };
-    body.addEventListener('input', update); update();
-    link.addEventListener('click', () => {
-      post(path).then(() => { msg.textContent = 'Saved as messaged. Press Send in WhatsApp yourself.'; }).catch((e) => { msg.textContent = e.message; msg.className = 'err'; });
-    });
-    return [...top,
-      d.opened_at && h('div', { class: 'notice' }, 'WhatsApp was already opened for this lead on ' + when(d.opened_at) + '.'),
-      d.warnings.length > 0 && h('div', { class: 'notice' }, 'Before sending:', h('ul', {}, d.warnings.map((w) => h('li', {}, w)))),
-      h('p', {}, d.replied ? 'This business replied to your email.' : d.public ? 'This business shows a WhatsApp number on its own pages.' : 'This is the business\'s phone number. It may or may not be on WhatsApp.'),
-      d.language && h('p', {}, 'Language: ', chip(d.language, 'blue')),
-      h('label', { class: 'f' }, 'Message', body),
-      h('p', { class: 'muted' }, 'This opens the WhatsApp chat with the message filled in. Nothing is sent until you press Send there. If the number is not on WhatsApp, WhatsApp itself tells you so and offers to invite it. If they ask you to stop, add the number on the Opt-outs page.'),
-      msg, h('p', {}, link, ' ', view)].filter(Boolean);
+const phoneLink = (id,name,number) => h('button',{class:'linkbtn',onclick:()=>openWhatsApp(id,name)},number);
+function openWhatsApp(id,name) {
+  const path='leads/'+encodeURIComponent(id);
+  return loadPanel('WhatsApp',path+'/whatsapp',d=>{
+    const msg=h('p',{role:'status'}), body=h('textarea',{rows:12,'aria-label':'WhatsApp proposal'});
+    body.value=d.text;
+    const act=async action=>{
+      try {
+        const result=await post(path+'/phone',{action,body:body.value});
+        if(result.body) body.value=result.body;
+        if(result.url) {
+          const link=h('a',{class:'btn primary',href:result.url,target:'_blank',rel:'noopener noreferrer'},'Continue to WhatsApp');
+          msg.replaceChildren(link);
+        } else msg.textContent='Saved.';
+      } catch(e) {msg.textContent=e.message;}
+    };
+    const button=(label,action)=>h('button',{class:'btn',onclick:()=>act(action)},label);
+    return [panelHead(name,d.number || 'No confirmed number'),msg,
+      d.blockers.length ? h('p',{class:'notice'},d.blockers.join(' ')) : [
+        body,h('div',{class:'actions'},button('Generate message','generate'),button('Save edit','save'),
+        h('button',{class:'btn',onclick:async()=>{await navigator.clipboard.writeText(body.value);msg.textContent='Copied.'}},'Copy'),
+        button('Open WhatsApp','open'),button('Confirm sent','contacted'),button('Mark unreachable','unreachable'))],
+      d.contacted && !d.replied_whatsapp && button('Confirm reply','replied'),
+      h('button',{class:'btn',onclick:()=>openLead(id)},'View business')];
   });
 }
 
 // ---- other pages
-async function draftsPage() {
-  const rows = await api('outreach');
-  return [...head('Email drafts', 'Drafts waiting in Gmail, and what happened after you sent them.'),
-    rows.length ? table([
-      { label: 'Business', get: (r) => h('button', { class: 'linkbtn strong', onclick: () => openLead(r.lead_id) }, r.name) },
-      { label: 'To', get: (r) => r.recipient || r.email || '—' }, { label: 'Channel', get: (r) => r.channel === 'whatsapp' ? chip('WhatsApp', 'green') : 'Email' }, { label: 'Stage', get: (r) => chip({ first: 'First email', followup: 'Follow-up', replied: 'Replied', opted_out: 'Opted out' }[r.stage] || r.stage, { first: 'blue', followup: 'violet', replied: 'green' }[r.stage]) },
-      { label: 'Drafted', get: (r) => when(r.drafted_at) || '—' }, { label: 'Sent', get: (r) => when(r.sent_at) || '—' },
-      { label: 'Replied', get: (r) => when(r.replied_at) || '—' }, { label: 'Follow-up due', get: (r) => day(r.followup_due_at) || '—' },
-    ], rows) : empty('No drafts yet. They appear here once Gmail is connected and the first emails are prepared.')];
-}
 async function optoutsPage() {
   const rows = await api('suppression');
   const input = h('input', { type: 'text', name: 'contact', required: true, placeholder: 'name@example.com or +44…' });
@@ -358,69 +362,142 @@ async function optoutsPage() {
   return [...head('Opt-outs', 'People here are never contacted again. Adding one is permanent.'), form, msg,
     rows.length ? table([{ label: 'Contact', get: (r) => r.email_or_phone }, { label: 'Reason', get: (r) => ({ manual: 'Added by hand', opt_out: 'Asked to stop', hard_bounce: 'Address does not exist' })[r.reason] || r.reason }, { label: 'Added', get: (r) => when(r.added_at) }], rows) : empty('Nobody has opted out.')];
 }
-async function sourcesPage() {
-  const [d, s] = await Promise.all([api('overview'), api('setup')]);
-  const have = Object.fromEntries(d.sources.map((r) => [r.key, r]));
-  const names = [...new Set([...s.sources.map((x) => x.name), ...Object.keys(have)])];
-  names.sort((a, b) => (have[b]?.records || 0) - (have[a]?.records || 0));
-  return [...head('Sources', 'Where the leads come from. One lead can come from several sources.'),
-    table([{ label: 'Source', get: (n) => src(n) }, { label: 'Records in leads', num: true, get: (n) => num(have[n]?.records) },
-      { label: 'Last collected', get: (n) => when(have[n]?.last_fetched) || '—' },
-      { label: 'Status', get: (n) => (have[n] ? h('span', { class: 'tag ok' }, 'Loaded') : h('span', { class: 'tag' }, 'No leads yet')) }], names),
-    h('h2', { class: 'bar' }, 'Latest runs'),
-    table([{ label: 'Run', get: (r) => JOBS[r.flow]?.[0] || 'Data load' }, { label: 'Status', get: (r) => h('span', { class: r.status === 'success' ? 'tag ok' : 'tag bad' }, r.status === 'success' ? 'OK' : r.status) }, { label: 'Started', get: (r) => when(r.started_at) },
-      { label: 'New', num: true, get: (r) => num((r.counts.process || r.counts).new) }, { label: 'Updated', num: true, get: (r) => num((r.counts.process || r.counts).updated) },
-      { label: 'Too old', num: true, get: (r) => num((r.counts.process || r.counts).too_old) }, { label: 'Not a business', num: true, get: (r) => num((r.counts.process || r.counts).not_business) }], d.runs)];
+function leadControls(d) {
+  const box=h('div',{class:'actions'}), msg=h('p',{role:'status'});
+  const path='leads/'+encodeURIComponent(d.lead_id);
+  const action=(label,fn)=>h('button',{class:'btn',onclick:async e=>{
+    e.currentTarget.disabled=true;
+    try {await fn();} catch(err){msg.textContent=err.message;}
+    finally {box.querySelectorAll('button').forEach(b=>b.disabled=false);}
+  }},label);
+  const permission=async channel=>{
+    const note=prompt('Record how and when this business authorized '+channel+' contact.');
+    if(!note) return;
+    if(!confirm('Confirm the recipient, applicable country rules and disclosures for this channel.'+
+      (channel==='whatsapp'?' Confirm this number supports WhatsApp.':''))) return;
+    await post(path+'/permission',{channel,note,reviewed:true}); await openLead(d.lead_id);
+  };
+  box.append(action('Review website',async()=>{
+    const status=prompt('Assessment: verified_none, working, broken, outdated, or unknown.');if(!status)return;
+    const source=prompt('Evidence source'); if(!source)return;
+    const reason=prompt('What did you verify?'); if(!reason)return;
+    await post(path+'/assessment',{status,source,reason});await openLead(d.lead_id);
+  }));
+  if(d.email) box.append(action('Email permission',()=>permission('email')));
+  if(d.phone_e164||d.whatsapp_number) box.append(action('WhatsApp permission',()=>permission('whatsapp')));
+  if(d.status!=='archived') box.append(action('Delete lead',async()=>{
+    if(!confirm('Remove '+d.name+' from active work and exclude it from future imports?'))return;
+    await post(path+'/archive'); closePanel(); await show();
+  }));
+  return [box,msg];
 }
-const JOBS = {
-  'gmail-sync': ['Gmail sync', 'Finds sent, replied, bounced and opted-out emails; prepares follow-up drafts'],
-  'daily-drafts': ['Daily check', 'Finds opening dates'],
-  'monthly-collect': ['Monthly collect', 'Collects new businesses and closes missing ones'],
-  'backup-check': ['Backup check', 'Makes sure last night’s backup exists'],
+async function activityPage(key) {
+  const rows=await api('activity/'+key);
+  return [h('h1',{},routeTitle(key)),rows.length?table([
+    {label:'Business',get:r=>h('button',{class:'linkbtn',onclick:()=>openLead(r.lead_id)},r.name)},
+    {label:'Channel',get:r=>r.channel},{label:'Recipient',get:r=>r.recipient},
+    {label:'Mailbox',get:r=>r.mailbox||'—'},{label:'Prepared',get:r=>when(r.drafted_at)},
+    {label:'Sent',get:r=>when(r.sent_at)},{label:'Reply',get:r=>when(r.replied_at)}
+  ],rows):empty('No businesses in this section yet.')];
+}
+const inputField=(label,value,type='text')=>{
+  const input=h('input',{type,value:value??'',min:type==='number'?0:undefined});
+  return {input,el:h('label',{class:'f'},label,input)};
 };
-function cronText(cron) {
-  const [m, hr, dom] = cron.split(' ');
-  if (m.startsWith('*/')) return 'Every ' + m.slice(2) + ' minutes';
-  const at = hr.padStart(2, '0') + ':' + m.padStart(2, '0');
-  return dom === '*' ? 'Every day at ' + at : 'Monthly, day ' + dom + ' at ' + at;
+function saveButton(label,fn) {
+  const msg=h('span',{role:'status',class:'muted'});
+  const button=h('button',{class:'btn',onclick:async()=>{
+    button.disabled=true;
+    try {await fn();msg.textContent='Saved.';} catch(err){msg.textContent=err.message;}
+    finally{button.disabled=false;}
+  }},label);
+  return [button,msg];
 }
-async function setupPage() {
-  const d = await api('setup');
-  const item = (name, ok, text) => ({ name, ok, text });
-  return [...head('Setup', 'What must be connected before emails can be drafted.'),
-    table([{ label: 'Item', get: (r) => r.name }, { label: 'Status', get: (r) => h('span', { class: r.ok ? 'tag ok' : 'tag warn' }, r.ok ? 'Ready' : 'Not ready') }, { label: 'Details', get: (r) => r.text }], [
-      item('Website checks', d.checked >= d.total, num(d.checked) + ' of ' + num(d.total) + ' leads checked, running all day. Last one: ' + (when(d.last_checked) || 'none')),
-      item('Gmail', d.state.gmail, d.state.gmail ? 'Connected' : 'Sign in with the Google account that should hold the drafts'),
-      item('AI writing', d.state.ai, d.state.ai ? 'Connected. Writes a different email for each business' : 'Add GROQ_API_KEY (and GEMINI_API_KEY as a backup) to .env'),
-      item('Sender details', d.state.sender, d.warnings.length ? d.warnings.join(' ') : 'Complete'),
-    ]),
-    h('h2', { class: 'bar' }, 'Automatic schedule'),
-    table([{ label: 'Task', get: (r) => JOBS[r.name][0] }, { label: 'What it does', get: (r) => JOBS[r.name][1] }, { label: 'When (' + d.timezone + ')', get: (r) => cronText(r.cron) },
-      { label: 'Last run', get: (r) => (r.last ? when(r.last.started_at) : 'Not yet') },
-      { label: 'Result', get: (r) => (r.last ? h('span', { class: { success: 'tag ok', failed: 'tag bad' }[r.last.status] || 'tag warn' }, { success: 'OK', failed: 'Failed', running: 'Running' }[r.last.status] || r.last.status) : '—') }], d.schedule),
-    h('h2', { class: 'bar' }, 'Current rules'), h('div', { class: 'card' }, h('dl', {},
-      h('dt', {}, 'Opened since'), h('dd', {}, day(d.since)), h('dt', {}, 'Unknown dates'), h('dd', {}, d.include_unknown_age ? 'Included' : 'Excluded'),
-      h('dt', {}, 'Monthly countries'), h('dd', {}, d.countries.length ? d.countries.map(country).join(', ') : 'All'), h('dt', {}, 'Automatic drafts'), h('dd', {}, d.auto_drafts ? 'On' : 'Off, made one by one here'), h('dt', {}, 'Drafts per day'), h('dd', {}, num(d.drafts_per_day)), h('dt', {}, 'Follow-up after'), h('dd', {}, d.followup_after_days + ' days')))];
+async function automationPage() {
+  const w=await api('workspace'), p=w.preferences;
+  const names={collection:'New data collection',refresh:'Business refresh',websites:'Website checking',ai:'AI proposals',drafts:'Gmail draft creation',sent_sync:'Sent synchronization',reply_sync:'Reply synchronization'};
+  const update=async patch=>{await post('preferences',patch);await show();};
+  return [...head('Automation','Worker heartbeat · '+(when(w.heartbeat.at)||'Waiting for worker')),
+    h('div',{class:'bar'},chip(p.paused?'Paused':'Available',p.paused?'orange':'green'),saveButton(p.paused?'Resume':'Pause all',()=>update({paused:!p.paused}))),
+    table([{label:'Operation',get:r=>names[r.name]}, {label:'Schedule',get:r=>r.enabled?'Enabled':'Disabled'},
+      {label:'Last result',get:r=>r.last?.status||'No runs'}, {label:'Progress / error',get:r=>r.last?.counts?JSON.stringify(r.last.counts).slice(0,200):'—'}, {label:'Last success',get:r=>when(r.last_success)||'—'},
+      {label:'Next due',get:r=>when(r.due)||'—'},
+      {label:'Control',get:r=>saveButton(r.enabled?'Disable':'Enable',()=>update({enabled:r.enabled?p.enabled.filter(x=>x!==r.name):[...p.enabled,r.name]}))}],w.operations)];
 }
-
-const PAGES = { overview: overviewPage, leads: leadsPage, drafts: draftsPage, optouts: optoutsPage, sources: sourcesPage, setup: setupPage };
+async function countriesPage() {
+  const [w,d,work]=await Promise.all([api('workspace'),api('overview'),api('country-work')]), disabled=w.preferences.disabled_countries;
+  const counts=new Map((d.countries||[]).map(r=>[r.key,r]));
+  return [h('h1',{},'Countries'),table([{label:'Country',get:c=>country(c)},
+    {label:'Contactable',get:c=>d.pending?'Calculating':num(counts.get(c)?.total)},
+    {label:'Email',get:c=>d.pending?'Calculating':num(counts.get(c)?.email)},
+    {label:'Phone',get:c=>d.pending?'Calculating':num(counts.get(c)?.phone)},
+    {label:'Pending drafts',get:c=>num(work.outreach[c]?.drafts)}, {label:'Contacted',get:c=>num(work.outreach[c]?.contacted)}, {label:'Eligible',get:c=>num(work.remaining[c])},
+    {label:'Daily rotation',get:c=>saveButton(disabled.includes(c)?'Enable':'Disable',async()=>{
+      await post('preferences',{disabled_countries:disabled.includes(c)?disabled.filter(x=>x!==c):[...disabled,c]});await show();
+    })}],w.countries)];
+}
+async function accountsPage() {
+  const boxes=await api('accounts');
+  return [...head('Email Accounts','Each mailbox owns its drafts and authorization.'),...boxes.map(b=>{
+    const fields=[['email','Email','email'],['label','Display name','text'],['draft_limit','Daily drafts','number'],['inventory_limit','Maximum drafts','number'],['operating_limit','Daily operating budget','number']].map(([key,label,type])=>({key,type,...inputField(label,b[key],type)}));
+    const enabled=h('input',{type:'checkbox',checked:b.enabled});
+    const provider=h('select',{},['gmail','imap'].map(v=>h('option',{value:v,selected:b.provider===v},v==='gmail'?'Google OAuth':'TLS IMAP')));
+    return h('section',{class:'card gap'},h('h2',{},b.label||'Mailbox '+b.slot),
+      h('p',{},chip(b.authorized?'Authorization configured':'Awaiting authorization',b.authorized?'green':'gray'),' · '+num(b.pending)+' pending · '+num(b.sent)+' sent · '+num(b.capacity)+' capacity'),
+      h('div',{class:'filters'},fields.map(x=>x.el),h('label',{class:'f'},'Provider',provider),h('label',{},enabled,' Enabled')),
+      saveButton('Save mailbox',async()=>{const value=Object.fromEntries(fields.map(x=>[x.key,x.type==='number'?Number(x.input.value):x.input.value]));await post('accounts/'+b.slot,{...value,enabled:enabled.checked,provider:provider.value});await show();}),
+      b.provider==='imap' && h('small',{},'Use the private secrets/imap-'+b.slot+'.json connection file.'),
+      b.email && b.provider==='gmail' && saveButton('Connect Google account',async()=>{const r=await post('accounts/'+b.slot+'/connect');location.assign(r.url);}));
+  })];
+}
+async function settingsPage() {
+  const w=await api('workspace'),p=w.preferences, profile=w.profile;
+  const fields=[['email_goal','Daily email goal'],['phone_goal','Daily phone goal'],['collection_days','Collection interval (days)']].map(([key,label])=>({key,...inputField(label,p[key],'number')}));
+  const providers=inputField('Confirmed free-tier providers in priority order',p.free_providers.join(', '));
+  const info=['company','website','behance','fiverr','price'].map(key=>({key,...inputField(key[0].toUpperCase()+key.slice(1),profile[key],key==='price'?'number':'text')}));
+  const services=Object.entries(profile.services).map(([key,values])=>{const input=h('textarea',{rows:3});input.value=values.join('\n');return {key,input,el:h('label',{class:'f'},key,input)};});
+  return [h('h1',{},'Settings'),h('div',{class:'bar'},saveButton('Refresh database statistics',()=>post('statistics'))),h('section',{class:'card gap'},h('h2',{},'Workload and providers'),h('div',{class:'filters'},fields.map(x=>x.el),providers.el),
+    h('p',{class:'muted'},'Use groq, gemini or openrouter only after confirming free billing for that account.'),
+    saveButton('Save workload',async()=>post('preferences',{...Object.fromEntries(fields.map(x=>[x.key,Number(x.input.value)])),free_providers:providers.input.value.split(',').map(x=>x.trim()).filter(Boolean)}))),
+    h('section',{class:'card gap'},h('h2',{},'Company and service catalog'),h('div',{class:'filters'},info.map(x=>x.el)),
+    h('details',{},h('summary',{},'Edit service descriptions'),h('div',{class:'filters'},services.map(x=>x.el))),
+    saveButton('Save company settings',async()=>post('profile',{...Object.fromEntries(info.map(x=>[x.key,x.key==='price'?Number(x.input.value):x.input.value])),services:Object.fromEntries(services.map(x=>[x.key,x.input.value.split('\n').filter(Boolean)]))})))];
+}
+const leadScopes = {'no-site':{website:'no_site'},broken:{website:'broken'},outdated:{website:'outdated'},working:{website:'working'},phone:{phone:'yes'},deleted:{queue:'deleted'}};
+const routeTitle = key=>document.querySelector('#nav a[href="#'+key+'"]')?.textContent || 'All Leads';
+const PAGES = {overview:overviewPage, leads:leadsPage, optouts:optoutsPage,
+  countries:countriesPage, accounts:accountsPage, automation:automationPage, settings:settingsPage};
+for(const key of Object.keys(leadScopes)) PAGES[key]=leadsPage;
+for(const key of ['drafts','sent','prepared','contacted','replies']) PAGES[key]=()=>activityPage(key);
 let request = 0;
 let current = null;
 async function show() {
   const mine = ++request;
   const [name, query] = location.hash.slice(1).split('?');
   const key = PAGES[name] ? name : 'overview';
-  closePanel(); tip.hidden = true;
+  $('mobile-nav').value='#'+key;
+  if(query!==undefined) routeQueries[key]=query;
+  const effective=query ?? routeQueries[key] ?? '';
+  const focusedSearch=document.activeElement?.matches('input[type=search]');
+  clearTimeout(debounce); closePanel(); tip.hidden = true;
   for (const a of document.querySelectorAll('#nav a')) a.hash === '#' + key ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
-  if (key !== current) main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
+  if (key !== current && !main.childElementCount) main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
   try {
     opts ??= await api('options');
-    const kids = await PAGES[key](new URLSearchParams(query || ''));
+    const kids = await PAGES[key](new URLSearchParams(effective));
     if (mine !== request) return;
     main.replaceChildren(...kids.flat(Infinity).filter(Boolean));
     if (key !== current) scrollTo(0, 0);
+    if (focusedSearch && key === current) {const input=main.querySelector('input[type=search]');input?.focus();input?.setSelectionRange(input.value.length,input.value.length);}
     current = key;
   } catch (e) { if (mine === request) main.replaceChildren(h('p', { class: 'err' }, e.message), h('button', { class: 'btn', onclick: show }, 'Try again')); }
 }
+const mobileNav=$('mobile-nav');
+for(const label of document.querySelectorAll('#nav strong')){
+  const group=h('optgroup',{label:label.textContent});let link=label.nextElementSibling;
+  while(link && link.tagName==='A') {group.append(h('option',{value:link.hash},link.textContent));link=link.nextElementSibling;}
+  mobileNav.append(group);
+}
+mobileNav.addEventListener('change',()=>{location.hash=mobileNav.value;});
 addEventListener('hashchange', show);
 show();
