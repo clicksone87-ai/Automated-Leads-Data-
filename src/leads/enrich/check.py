@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import structlog
-from sqlalchemy import ColumnElement, Select, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, Select, and_, or_, select, text, update
 
 from leads import monitoring
 from leads.db import lock_leads, session_scope
@@ -238,13 +238,17 @@ def _save(
     counts: dict[str, int] = {}
     with session_scope() as session:
         lock_leads(session)
-        domains = {d for lead in leads if (d := lead.domain)}
+        domains = sorted({d for lead in leads if (d := lead.domain)})
         crowded = set(
             session.scalars(
-                select(Lead.domain)
-                .where(Lead.domain.in_(domains))
-                .group_by(Lead.domain)
-                .having(func.count() > MAX_LEADS_PER_SITE)
+                text("""
+                    SELECT candidate.domain
+                    FROM unnest(CAST(:domains AS text[])) AS candidate(domain)
+                    WHERE EXISTS (
+                        SELECT 1 FROM leads l WHERE l.domain = candidate.domain OFFSET :threshold
+                    )
+                """),
+                {"domains": domains, "threshold": MAX_LEADS_PER_SITE},
             )
         )
         for lead in leads:
