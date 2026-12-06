@@ -26,6 +26,16 @@ def perform(name: str, prefs: dict[str, Any]) -> dict[str, Any]:
     if name == "collection":
         from leads.flows.monthly_collect import monthly_collect
 
+        if prefs.get("finish_current_first"):
+            from sqlalchemy import exists, text
+
+            from leads.contact import ACTIVE_SQL
+            from leads.web.workflow import remaining
+
+            with session_scope() as db:
+                backlog = exists().select_from(Lead).where(text(ACTIVE_SQL), remaining())
+                if db.scalar(select(backlog)):
+                    return {"existing_leads_remaining": 1}
         return monthly_collect()
     if name == "refresh":
         from leads.pipeline.refresh import run_refresh
@@ -119,6 +129,8 @@ def workspace_tick() -> dict[str, Any]:
     for idx, name in enumerate(OPERATIONS):
         with session_scope() as lock:
             prefs = controls(lock)
+            if prefs.get("morning_batches") and name in ("ai", "drafts"):
+                continue
             if not within_session() or prefs["paused"] or name not in prefs["enabled"]:
                 continue
             if not lock.scalar(select(func.pg_try_advisory_xact_lock(748330 + idx))):
@@ -144,8 +156,16 @@ def workspace_tick() -> dict[str, Any]:
                 results[name] = {"error": type(exc).__name__}
                 finish_run(run_id, "failed", results[name])
             else:
-                finish_run(run_id, "success", results[name])
+                deferred = name == "collection" and results[name].get("existing_leads_remaining")
+                finish_run(run_id, "deferred" if deferred else "success", results[name])
     return results
+
+
+@flow(name="daily-preparation", log_prints=True)
+def daily_preparation() -> dict[str, int]:
+    from leads.daily_queue import prepare_day
+
+    return prepare_day() if within_session() else {"expired": 1}
 
 
 @flow(name="workspace-statistics", log_prints=True)

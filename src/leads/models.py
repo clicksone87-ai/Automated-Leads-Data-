@@ -193,6 +193,7 @@ class Outreach(Base):
     gmail_thread_id: Mapped[str | None]
     drafted_at: Mapped[datetime | None]
     sent_at: Mapped[datetime | None]
+    whatsapp_opened_at: Mapped[datetime | None]
     replied_at: Mapped[datetime | None]
     bounced: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     opted_out: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))

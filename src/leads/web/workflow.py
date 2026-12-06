@@ -121,6 +121,8 @@ def summary(db: Session) -> dict[str, Any]:
         "drafts": pending_email(),
         "sent": and_(Outreach.channel == "email", Outreach.sent_at.is_not(None)),
         "prepared": prepared_phone(),
+        "to_contact": and_(prepared_phone(), Outreach.whatsapp_opened_at.is_(None)),
+        "touched": and_(prepared_phone(), Outreach.whatsapp_opened_at.is_not(None)),
         "contacted": and_(Outreach.channel == "whatsapp", Outreach.sent_at.is_not(None)),
     }
     base.update(
@@ -162,6 +164,13 @@ def summary(db: Session) -> dict[str, Any]:
         .where(text(ACTIVE_SQL), remaining(), *phone_eligible())
     )
     prefs = controls(db)
+    base["email_goal"], base["phone_goal"] = prefs["email_goal"], prefs["phone_goal"]
+    base["email_permission_on_file"], base["phone_permission_on_file"] = db.execute(
+        select(
+            exists().where(Lead.email_permission.is_not(None)),
+            exists().where(Lead.whatsapp_permission.is_not(None)),
+        )
+    ).one()
     base["monthly_goal"] = 24 * (prefs["email_goal"] + prefs["phone_goal"])
     base["monthly_remaining"] = max(0, base["monthly_goal"] - base["month"])
     return base

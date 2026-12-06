@@ -22,7 +22,7 @@ log = structlog.get_logger(__name__)
 
 
 def build_deployments(settings: Settings) -> list[Any]:
-    from leads.jobs import workspace_statistics, workspace_tick
+    from leads.jobs import daily_preparation, workspace_statistics, workspace_tick
 
     return [
         workspace_tick.to_deployment(
@@ -34,6 +34,11 @@ def build_deployments(settings: Settings) -> list[Any]:
         workspace_statistics.to_deployment(
             name="snapshot",
             schedule=Cron("0 1 * * *", timezone=settings.timezone),
+            concurrency_limit=1,
+        ),
+        daily_preparation.to_deployment(
+            name="morning-drafts",
+            schedule=Cron("0 3,6,9,12,15,18,21 * * *", timezone="Asia/Karachi"),
             concurrency_limit=1,
         ),
     ]

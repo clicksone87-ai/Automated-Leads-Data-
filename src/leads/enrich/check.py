@@ -194,6 +194,9 @@ def changes(
             if via == "email"
             else "found through a social profile name"
         )
+    if check.status == WebsiteStatus.WORKING and check.outdated_reason:
+        values.update(website_status="outdated", assessment_source=check.final_url or lead.website,
+                      website_reason=check.outdated_reason)
     if check.status != WebsiteStatus.WORKING or shared:
         return values
     values.update(
@@ -254,7 +257,10 @@ def _save(
             session.execute(
                 update(Lead)
                 .where(
-                    Lead.lead_id == lead.lead_id, Lead.website.is_not_distinct_from(lead.website)
+                    Lead.lead_id == lead.lead_id,
+                    Lead.website.is_not_distinct_from(lead.website),
+                    Lead.status == LeadStatus.ACTIVE,
+                    Lead.website_checked_at.is_not_distinct_from(lead.website_checked_at),
                 )
                 .values(**values)
             )
@@ -295,7 +301,9 @@ def check_pending(limit: int | None = None, *, recheck: bool = False) -> dict[st
     while limit is None or counts["checked"] < limit:
         size = BATCH if limit is None else min(BATCH, limit - counts["checked"])
         with session_scope() as session:
-            leads = list(session.scalars(pending(size, recheck=recheck, cutoff=cutoff)))
+            leads = list(session.scalars(pending(size, recheck=False, cutoff=cutoff)))
+            if recheck and not leads:
+                leads = list(session.scalars(pending(size, recheck=True, cutoff=cutoff)))
         if not leads:
             break
         targets = _targets(leads)

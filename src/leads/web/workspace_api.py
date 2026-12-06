@@ -43,6 +43,8 @@ def business(db: Session, key: str) -> Lead:
 
 
 class Preferences(BaseModel):
+    morning_batches: bool = False
+    finish_current_first: bool = False
     paused: bool = False
     enabled: list[str] = Field(default_factory=list)
     collection_days: int = Field(default=45, ge=1, le=365)
@@ -273,6 +275,7 @@ def phone(key: str, payload: PhoneAction, db: DB) -> dict[str, Any]:
     if payload.action == "contacted":
         row.sent_at = row.sent_at or now
     if payload.action == "open":
+        row.whatsapp_opened_at = row.whatsapp_opened_at or now
         return {
             "url": "https://wa.me/"
             + str(state.number).lstrip("+")
@@ -299,6 +302,8 @@ def activity(
         "drafts": (pending_email(),),
         "sent": (Outreach.channel == "email", Outreach.sent_at.is_not(None)),
         "prepared": (prepared_phone(),),
+        "to-contact": (prepared_phone(), Outreach.whatsapp_opened_at.is_(None)),
+        "touched": (prepared_phone(), Outreach.whatsapp_opened_at.is_not(None)),
         "contacted": (Outreach.channel == "whatsapp", Outreach.sent_at.is_not(None)),
         "replies": (Outreach.replied_at.is_not(None),),
     }
@@ -324,6 +329,7 @@ def activity(
             Mailbox.email.label("mailbox"),
             Outreach.gmail_message_id,
             Outreach.drafted_at,
+            Outreach.whatsapp_opened_at,
             Outreach.sent_at,
             Outreach.replied_at,
         )

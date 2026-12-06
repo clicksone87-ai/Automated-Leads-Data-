@@ -273,6 +273,26 @@ def save(settings: Settings, gmail: Gmail, lead_id: str = "a", body: str = BODY)
     )
 
 
+def test_daily_phone_goal_and_repeat_run(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    from leads import daily_queue, workspace
+
+    monkeypatch.setattr(daily_queue, "get_settings", lambda: settings)
+    monkeypatch.setattr(ai, "write_email", lambda *a, **k: ai.Email("Proposal", BODY, "test"))
+    with db.session_scope() as session:
+        workspace.save(session, "controls", {
+            "morning_batches": True, "paused": False, "phone_goal": 1, "email_goal": 0,
+            "free_providers": ["groq", "gemini"],
+        })
+        lead = session.get_one(Lead, "a")
+        lead.phone_e164 = "+442012345678"
+        lead.whatsapp_permission = "Requested a WhatsApp proposal"
+    assert daily_queue.prepare_day() == {"email": 0, "whatsapp": 1}
+    assert daily_queue.prepare_day() == {"email": 0, "whatsapp": 0}
+    with db.session_scope() as session:
+        row = session.scalars(select(Outreach)).one()
+        assert row.prepared_body == BODY and row.sent_at is None
+
+
 def rows() -> list[Outreach]:
     with db.session_scope() as s:
         return list(s.scalars(select(Outreach).order_by(Outreach.id)))

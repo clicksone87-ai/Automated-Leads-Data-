@@ -9,9 +9,9 @@ from leads.settings import CollectSettings, Settings
 from leads.sources.registries import REGISTRY_SOURCES
 
 
-def test_only_workspace_dispatch_and_statistics_are_scheduled() -> None:
+def test_workspace_dispatch_statistics_and_morning_preparation_are_scheduled() -> None:
     deployments = deploy.build_deployments(Settings())
-    assert [item.name for item in deployments] == ["workspace", "snapshot"]
+    assert [item.name for item in deployments] == ["workspace", "snapshot", "morning-drafts"]
     assert not CollectSettings().on_start
 
 

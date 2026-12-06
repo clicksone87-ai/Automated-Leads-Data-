@@ -99,6 +99,7 @@ class WebsiteCheck:
     contacts: Contacts = field(default_factory=Contacts)
     text: str = ""  # visible text, to recognise whose site it is
     checked_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    outdated_reason: str | None = None
 
 
 # --- HTML helpers -----------------------------------------------------------------------
@@ -575,6 +576,13 @@ async def check_website(
         return check
 
     page_url = home.final_url or url
+    markup = parse_html(home.html)
+    if markup.css_first("frameset frame") is not None:
+        check.outdated_reason = "The homepage uses legacy frameset navigation."
+    elif markup.css_first(
+        'object[type="application/x-shockwave-flash"],embed[type="application/x-shockwave-flash"]'
+    ) is not None:
+        check.outdated_reason = "The homepage embeds Adobe Flash content."
     contacts = [extract_contacts(home.html, page_url, country_iso2)]
     check.text = visible_text(home.html)
     contact_url = find_contact_url(home.html, page_url)

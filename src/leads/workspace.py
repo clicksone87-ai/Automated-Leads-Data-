@@ -16,6 +16,8 @@ from leads.settings import Settings, get_settings
 ZONE = ZoneInfo("Asia/Karachi")
 OPERATIONS = ("collection", "refresh", "websites", "ai", "drafts", "sent_sync", "reply_sync")
 DEFAULTS: dict[str, Any] = {
+    "morning_batches": False,
+    "finish_current_first": False,
     "paused": False,
     "collection_days": 45,
     "email_goal": 0,
@@ -115,7 +117,9 @@ def available_mailbox(db: Session, base: Settings | None = None) -> Mailbox | No
     )
 
 
-def next_lead(db: Session, job: str, prefs: dict[str, Any]) -> str | None:
+def next_lead(
+    db: Session, job: str, prefs: dict[str, Any], *, skip: set[str] | None = None
+) -> str | None:
     from leads.contact import EMAIL_SQL
     from leads.outreach.gmail_drafts import candidates_query
 
@@ -130,12 +134,16 @@ def next_lead(db: Session, job: str, prefs: dict[str, Any]) -> str | None:
             Lead.country_iso2.is_not(None),
             Lead.country_iso2.not_in(prefs["disabled_countries"]),
             ~exists().where(Suppression.email_or_phone == Lead.phone_e164),
-            generated if job == "drafts" else ~generated,
+            (Lead.website.is_(None) | Lead.website_status.is_not(None)),
         )
         .with_only_columns(Lead.lead_id, Lead.country_iso2)
     )
     settings = get_settings()
-    if job == "drafts" and not settings.outreach_postal_address.strip():
+    if job != "daily-email":
+        query = query.where(generated if job == "drafts" else ~generated)
+    if skip:
+        query = query.where(Lead.lead_id.not_in(skip))
+    if job in ("drafts", "daily-email") and not settings.outreach_postal_address.strip():
         query = query.where(Lead.country_iso2.not_in(settings.postal_disclosure_countries))
     # Start at the country after the previous selection and wrap once.
     for where in (
@@ -149,7 +157,7 @@ def next_lead(db: Session, job: str, prefs: dict[str, Any]) -> str | None:
     return None
 
 
-def next_phone(db: Session) -> str | None:
+def next_phone(db: Session, *, skip: set[str] | None = None) -> str | None:
     """Resume an unfinished phone lead; rotate countries after a preparation or exclusion."""
     from leads.contact import PHONE_SQL
 
@@ -185,6 +193,8 @@ def next_phone(db: Session) -> str | None:
             )
         ),
     )
+    if skip:
+        query = query.where(Lead.lead_id.not_in(skip))
     if cursor.get("lead") and db.scalar(query.where(Lead.lead_id == cursor["lead"])):
         return str(cursor["lead"])
     country = cursor.get("country", "")

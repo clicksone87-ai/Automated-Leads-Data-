@@ -201,7 +201,10 @@ def test_whatsapp_open_requires_a_prepared_message(client: TestClient) -> None:
         if action == "open":
             assert result.json()["url"].startswith("https://wa.me/")
             assert not client.get("/api/activity/contacted").json()
+            assert not client.get("/api/activity/to-contact").json()
+            assert client.get("/api/activity/touched").json()[0]["whatsapp_opened_at"]
     assert len(client.get("/api/activity/contacted").json()) == 1
+    assert not client.get("/api/activity/touched").json()
 
 
 def test_whatsapp_respects_opt_out(client: TestClient) -> None:

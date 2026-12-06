@@ -322,7 +322,7 @@ def lead_detail(session: Session, lead_id: str) -> dict[str, Any] | None:
         for r in session.execute(
             select(
                 Outreach.stage, Outreach.channel, Outreach.drafted_at, Outreach.sent_at,
-                Outreach.replied_at, Outreach.bounced, Outreach.opted_out,
+                Outreach.replied_at, Outreach.bounced, Outreach.opted_out, Outreach.whatsapp_opened_at,
             ).where(Outreach.lead_id == lead_id)
         ).mappings()
     ]  # fmt: skip

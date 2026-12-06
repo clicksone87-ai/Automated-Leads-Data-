@@ -7,7 +7,7 @@ const pct = (a, b) => (b ? Math.round((a / b) * 100) + '%' : '0%');
 const regions = new Intl.DisplayNames(['en'], { type: 'region' });
 const country = (c) => { try { return c ? regions.of(c) : 'Unknown'; } catch { return c; } };
 const day = (s) => (s ? new Date(s).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '');
-const when = (s) => (s ? new Date(s).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+const when = (s) => (s ? new Date(s).toLocaleString('en-GB', { timeZone:'Asia/Karachi', day: 'numeric', month: 'short', year:'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const SOURCE = { overture: 'Overture Maps', foursquare: 'Foursquare', companies_house: 'Companies House (UK)', osm: 'OpenStreetMap', sirene: 'SIRENE (France)', brreg: 'Brønnøysund (Norway)', abn: 'ABN (Australia)', canada: 'Corporations Canada', prh: 'PRH (Finland)', rik: 'e-Business Register (Estonia)', res: 'RES (Czechia)', us_ny: 'NY Department of State', us_co: 'Colorado Secretary of State', directories: 'Directories', registry: 'Company registry', wayback: 'Web archive', copyright: 'Website copyright year', website: 'Founding year on website', years_in_business: 'Years in business' };
 const WEB = { working: 'Working', broken: 'Broken', parked: 'Parked', redirect_social: 'Social page only', none: 'None listed', verified_none: 'Confirmed absent', outdated: 'Verified outdated', unverified: 'Needs verification', unsure: 'Could not tell' };
 const webState = (r) => (r.website_status ? WEB[r.website_status] : r.website_checked_at ? WEB.unsure : 'Not checked');
@@ -102,7 +102,11 @@ function columns(rows, go) {
   })), h('div', { class: 'colx', 'aria-hidden': 'true' }, rows.map((r) => h('span', {}, r.key)))];
 }
 async function overviewPage() {
-  const d=await api('workflow-summary');
+  const [d,stats,options]=await Promise.all([api('workflow-summary'),api('overview'),api('options')]);
+  const chart=(title,rows,label,filter)=>h('section',{class:'card'},h('h2',{},title),
+    hbars(rows.filter(r=>r.key).slice(0,10),label,r=>{
+      location.hash='leads?'+new URLSearchParams({[filter]:r.key});
+    }));
   const group=(title,items)=>h('section',{class:'card'},h('h2',{},title),
     h('dl',{class:'workflow-metrics'},items.map(([label,key,route])=>[
       h('dt',{},route?h('a',{href:'#'+route},label):label),h('dd',{},num(d[key]))])));
@@ -113,9 +117,16 @@ async function overviewPage() {
       ['Outdated','outdated','outdated'],['Working','working','working']]),
     group('Outreach',[['Pending Gmail drafts','drafts','drafts'],['Confirmed sent emails','sent','sent'],
       ['Remaining eligible phone leads','phone','phone'],['WhatsApp prepared','prepared','prepared'],
+      ['WhatsApp to contact','to_contact','prepared?queue=to-contact'],['Opened, awaiting confirmation','touched','prepared?queue=touched'],
       ['Confirmed WhatsApp contacts','contacted','contacted']]),
-    group('Workload',[['Processed today','today'],['Processed this month','month'],
-      ['Monthly goal','monthly_goal'],['Remaining monthly workload','monthly_remaining']]))];
+    group('Workload',[['Daily Gmail target','email_goal'],['Daily WhatsApp target','phone_goal'],
+      ['Processed today','today'],['Processed this month','month'],
+      ['Monthly goal','monthly_goal'],['Remaining monthly workload','monthly_remaining']])),
+    !d.email_permission_on_file && !d.phone_permission_on_file && h('p',{class:'notice'},
+      'No recipients have recorded email or WhatsApp permission. Open a business to record a request for a proposal.'),
+    h('div',{class:'workflow-grid'},chart('Top countries by businesses',stats.countries||[],r=>country(r.key),'country'),
+      chart('Top business categories',stats.categories||[],r=>options.categories[r.key]||r.key,'category')),
+    stats.refreshed_at && h('p',{class:'muted'},'Charts updated '+when(stats.refreshed_at))];
 }
 
 // ---- leads
@@ -242,7 +253,10 @@ function openLead(id) {
         row('Recommended service', d.service), row('Assessment source',d.assessment_source), row('Email permission',d.email_permission), row('WhatsApp permission',d.whatsapp_permission), row('Contact note', d.lawful_basis_note), row('Opened', d.created_date ? day(d.created_date) + ' (from ' + src(d.age_source) + ')' : 'Unknown')),
       leadControls(d),
       h('h2', {}, 'Where this came from'), h('dl', {}, d.source_records.map((s) => row(src(s.source), 'Record ' + s.source_record_id + ', collected ' + day(s.fetched_at)))),
-      d.outreach.length > 0 && [h('h2', { class: 'bar' }, 'Outreach'), h('dl', {}, d.outreach.map((o) => o.channel === 'whatsapp' ? row('WhatsApp', 'Opened ' + when(o.drafted_at)) : row(o.stage, 'Drafted ' + when(o.drafted_at) + (o.sent_at ? ', sent ' + when(o.sent_at) : ''))))],
+      d.outreach.length > 0 && [h('h2', { class: 'bar' }, 'Outreach'), h('dl', {}, d.outreach.map(o=>
+        row(o.channel==='whatsapp'?'WhatsApp':o.stage,[
+          o.drafted_at && 'Prepared '+when(o.drafted_at),o.whatsapp_opened_at && 'Opened '+when(o.whatsapp_opened_at),
+          o.sent_at && 'Sent '+when(o.sent_at)].filter(Boolean).join(' · '))))],
     ].flat(2).filter(Boolean);
   });
 }
@@ -293,14 +307,17 @@ function openWhatsApp(id,name) {
     const msg=h('p',{role:'status'}), body=h('textarea',{rows:12,'aria-label':'WhatsApp proposal'});
     body.value=d.text;
     const act=async action=>{
+      const chat=action==='open'?window.open('about:blank','_blank'):null;
+      if(action==='open' && !chat){msg.textContent='Allow pop-ups to open WhatsApp.';return;}
+      if(chat) chat.opener=null;
       try {
         const result=await post(path+'/phone',{action,body:body.value});
         if(result.body) body.value=result.body;
         if(result.url) {
-          const link=h('a',{class:'btn primary',href:result.url,target:'_blank',rel:'noopener noreferrer'},'Continue to WhatsApp');
-          msg.replaceChildren(link);
+          chat.location.replace(result.url);
+          msg.textContent='Chat opened. Confirm sent after sending in WhatsApp.';
         } else msg.textContent='Saved.';
-      } catch(e) {msg.textContent=e.message;}
+      } catch(e) {if(chat)chat.close();msg.textContent=e.message;}
     };
     const button=(label,action)=>h('button',{class:'btn',onclick:()=>act(action)},label);
     return [panelHead(name,d.number || 'No confirmed number'),msg,
@@ -380,7 +397,8 @@ function historyControls(key,params,previous,next) {
     h('button',{class:'btn',disabled:!next,onclick:()=>change({before:next,after:null})},'Next')));
 }
 async function activityPage(key,params) {
-  const d=await api('activity/'+key+'?'+new URLSearchParams({...Object.fromEntries(params),paged:'true'}));
+  const queue=key==='prepared' && ['to-contact','touched'].includes(params.get('queue'))?params.get('queue'):key;
+  const d=await api('activity/'+queue+'?'+new URLSearchParams({...Object.fromEntries(params),paged:'true'}));
   const cols=[{label:'Business',get:r=>h('button',{class:'linkbtn',onclick:()=>openLead(r.lead_id)},r.name)},
     {label:'Country',get:r=>country(r.country_iso2)},{label:['prepared','contacted'].includes(key)?'Phone':'Email',get:r=>r.recipient},
     {label:'Website',get:r=>r.website?safeLink(r.website,r.website):'None listed'},
@@ -388,6 +406,8 @@ async function activityPage(key,params) {
     {label:['sent','contacted'].includes(key)?'Contacted':'Prepared',get:r=>when(['sent','contacted'].includes(key)?r.sent_at:r.drafted_at)}];
   if(key==='drafts')cols.push({label:'Draft',get:r=>r.gmail_message_id?
     safeLink('https://mail.google.com/mail/u/?authuser='+encodeURIComponent(r.mailbox)+'#drafts/'+encodeURIComponent(r.gmail_message_id),'Open draft'):' '});
+  if(key==='prepared')cols.push({label:'WhatsApp',get:r=>h('button',{class:'btn',onclick:()=>openWhatsApp(r.lead_id,r.name)},'Review message')});
+  if(queue==='touched')cols.push({label:'Opened',get:r=>when(r.whatsapp_opened_at)});
   cols.push({label:'Action',get:deleteButton});
   return [h('h1',{},routeTitle(key)),historyControls(key,params,d.previous,d.next),d.rows.length?table(cols,d.rows):empty('No businesses in this section.')];
 }
