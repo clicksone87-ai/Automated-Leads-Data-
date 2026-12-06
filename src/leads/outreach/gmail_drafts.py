@@ -155,6 +155,7 @@ def create_daily_drafts(batch_size: int | None = None, *, dry_run: bool = False)
     from leads.google_auth import gmail_service
     from leads.outreach.drafts import check_account
     from leads.settings import get_settings
+    from leads.workspace import available_mailbox, mailbox_settings
 
     settings = get_settings()
     limit = settings.outreach.gmail_daily_send_limit
@@ -164,9 +165,20 @@ def create_daily_drafts(batch_size: int | None = None, *, dry_run: bool = False)
     with session_scope() as session:
         if not session.scalar(select(func.pg_try_advisory_xact_lock(748305))):
             return {"drafted": 0, "skipped": 0}
-        service = gmail_service(settings)
-        check_account(service, settings)
-        room = mailbox_room(service, settings.gmail_user_id, limit)
+        box = available_mailbox(session, settings)
+        if box is None:
+            return {"drafted": 0, "skipped": 0}
+        account = mailbox_settings(box, settings)
+        room = min(limit, box.operating_limit)
+        if box.provider == "imap":
+            from leads.outreach.imap_mailbox import has_room
+
+            if not has_room(box, account):
+                return {"drafted": 0, "skipped": 0}
+        else:
+            service = gmail_service(account)
+            check_account(service, account)
+            room = mailbox_room(service, account.gmail_user_id, room)
         wanted = min(room, batch_size) if batch_size is not None else room
         return _daily_batch(settings, wanted, dry_run=False)
 
